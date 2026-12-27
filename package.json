@@ -1,0 +1,26 @@
+{
+  "name": "rex-kanban",
+  "productName": "Rex Kanban",
+  "version": "0.1.0",
+  "description": "An independent macOS Kanban board for Rex terminal windows and OMP agents.",
+  "main": "main.cjs",
+  "private": true,
+  "scripts": {
+    "start": "sh setup.sh && electron .",
+    "package": "sh setup.sh && sh package.sh",
+    "test:navigation": "sh setup.sh && node navigation-smoke.cjs",
+    "test": "sh setup.sh && node smoke.cjs",
+    "test:images": "sh setup.sh && node images-smoke.cjs"
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "@electron/packager": "^19.0.1",
+    "electron": "^39.8.10",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "sixel": "^0.16.0",
+    "xterm-wasm-parts": "^0.4.1"
+  }
+}

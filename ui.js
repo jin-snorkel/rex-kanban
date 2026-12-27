@@ -1,0 +1,546 @@
+const {Terminal,FitAddon,WebLinksAddon,ImageAddon} = RexTerminal
+document.title = document.querySelector('header b').textContent = board.name
+const lanes = [...document.querySelectorAll('article')]
+const cards = new Map()
+const names = document.querySelector('#names')
+const dialog = document.querySelector('dialog')
+const input = dialog.querySelector('input')
+const boards = JSON.parse(localStorage.getItem('boards') || '["Main"]')
+let selected = Number(localStorage.getItem('selectedBoard'))
+const assignment = id => Number(localStorage.getItem(`board:${id}`))
+function count() {
+  lanes.forEach(el => el.querySelector('span').textContent = el.querySelectorAll('.card:not([hidden])').length)
+  const totals = boards.map(()=>0)
+  for (const id of cards.keys()) totals[assignment(id)]++
+  totals.forEach((n,i)=>names.children[i].querySelector('span').textContent=n)
+}
+function selectBoard(index) {
+  selected = index
+  localStorage.setItem('selectedBoard',index)
+  Array.from(names.children).forEach((button,i)=>button.setAttribute('aria-pressed',i===index))
+  for (const card of cards.values()) card.filter()
+  count()
+  names.children[index].scrollIntoView({inline:'nearest',block:'nearest'})
+  window.scrollTo(0,0)
+}
+function addTab(name,index) {
+  const button = document.createElement('button')
+  button.textContent = name
+  button.append(document.createElement('span'))
+  button.onclick = ()=>selectBoard(index)
+  button.ondragover = event=>{
+    if (!event.dataTransfer.types.includes('application/x-rex-window')) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    button.classList.add('over')
+  }
+  button.ondragleave = ()=>button.classList.remove('over')
+  button.ondrop = event=>{
+    event.preventDefault()
+    button.classList.remove('over')
+    const id = event.dataTransfer.getData('application/x-rex-window')
+    if (!cards.has(id) || assignment(id)===index) return
+    localStorage.setItem(`board:${id}`,index)
+    cards.get(id).filter()
+    count()
+  }
+  names.append(button)
+}
+boards.forEach(addTab)
+selectBoard(selected)
+document.querySelector('#new').onclick = ()=>{ input.value=''; input.setCustomValidity(''); dialog.showModal() }
+dialog.querySelector('button').onclick = ()=>dialog.close()
+input.oninput = ()=>input.setCustomValidity('')
+dialog.querySelector('form').onsubmit = event=>{
+  event.preventDefault()
+  const name = input.value.trim()
+  if (!name || boards.some(b=>b.toLowerCase()===name.toLowerCase())) {
+    input.setCustomValidity(name?'Board already exists':'Enter a board name')
+    input.reportValidity()
+    return
+  }
+  boards.push(name)
+  localStorage.setItem('boards',JSON.stringify(boards))
+  addTab(name,boards.length-1)
+  dialog.close()
+  selectBoard(boards.length-1)
+}
+const newCard = document.querySelector('#newCard')
+const fields = newCard.querySelector('form').elements
+const createButton = document.querySelector('#create')
+createButton.onclick = async()=>{
+  const sessions = await board.sessions()
+  fields.session.replaceChildren(...sessions.map(s=>new Option(s.label || s.session_id.slice(-8),s.session_id)),new Option('New session with same name',''))
+  const previous = document.activeElement.closest('.card')?.dataset.session || localStorage.lastSession
+  if (sessions.some(s=>s.session_id===previous)) fields.session.value = previous
+  fields.label.value = ''
+  newCard.querySelector('.error').textContent = ''
+  newCard.showModal()
+}
+document.querySelector('#cancelCard').onclick = ()=>newCard.close()
+document.querySelector('#browse').onclick = async()=>{
+  const dir = await board.directory()
+  if (dir) fields.directory.value = dir
+}
+newCard.querySelector('form').onsubmit = async e=>{
+  e.preventDefault()
+  const submit = newCard.querySelector('[type=submit]')
+  if (submit.disabled) return
+  submit.disabled = true
+  try {
+    const session = fields.session.value
+    const id = await board.createWindow({session,label:fields.label.value,directory:fields.directory.value,omp:fields.program.value==='OMP'})
+    localStorage.lastSession = session
+    localStorage.setItem(`board:${id}`,selected)
+    newCard.close()
+    document.querySelector('.big .expand')?.click()
+    await refreshWindows()
+    await cards.get(id)?.expand()
+  } catch(error) { newCard.querySelector('.error').textContent = error.message }
+  finally { submit.disabled = false }
+}
+document.addEventListener('keydown',e=>{
+  if (e.metaKey && e.key.toLowerCase()==='n' && !document.querySelector('dialog[open]')) {
+    e.preventDefault()
+    createButton.click()
+  }
+})
+const priority = ['blocked','error','working','done']
+const summarize = states => priority.find(s=>states.includes(s)) || 'idle'
+function rank(tab) {
+  const state = summarize(tab.states)
+  return state==='blocked'||state==='error' ? 0 : state==='done' ? 1 : state==='working' ? 2 : 3
+}
+function sortLane(lane) {
+  const items = [...lane.querySelectorAll('.card')]
+  items.sort((a,b)=>a.dataset.rank-b.dataset.rank || b.dataset.updated-a.dataset.updated)
+  items.forEach((item,index)=>item.style.order=index+1)
+}
+const terminals = new Map()
+function age(el) {
+  const minutes = Math.max(0, Math.floor((Date.now()-Number(el.dataset.since))/60000))
+  el.textContent = minutes<1?'Just now':minutes<60?`${minutes}m ago`:minutes<1440?`${Math.floor(minutes/60)}h ago`:`${Math.floor(minutes/1440)}d ago`
+}
+setInterval(()=>document.querySelectorAll('time[data-since]').forEach(age),30000)
+document.addEventListener('keydown',e=>{
+  if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || document.querySelector('dialog[open]') || e.target.matches('input,textarea,select')) return
+  const expanded = document.querySelector('.big')
+  if (expanded) {
+    if (e.key==='Escape') cards.get(expanded.dataset.window).back()
+    return
+  }
+  if (!e.key.startsWith('Arrow')) return
+  const current = e.target.closest('.card')
+  const columns = lanes.map(lane=>[...lane.querySelectorAll('.card:not([hidden])')].sort((a,b)=>a.style.order-b.style.order))
+  const across = e.key==='ArrowLeft'||e.key==='ArrowRight'
+  const step = e.key==='ArrowLeft'||e.key==='ArrowUp'?-1:1
+  const col = columns.findIndex(items=>items.includes(current))
+  let next
+  if (col<0) next = columns.find(items=>items.length)?.[0]
+  else if (across) {
+    const top = current.getBoundingClientRect().top
+    const distance = el=>Math.abs(el.getBoundingClientRect().top-top)
+    for (let i=col+step;columns[i];i+=step) {
+      if (columns[i].length) {next = columns[i].sort((a,b)=>distance(a)-distance(b))[0];break}
+    }
+  } else next = columns[col][columns[col].indexOf(current)+step]
+  e.preventDefault()
+  if (next) {
+    next.querySelector('.title').focus({preventScroll:true})
+    next.scrollIntoView({block:'nearest'})
+  }
+})
+function create({id,name,session}) {
+  const card = document.querySelector('template').content.firstElementChild.cloneNode(true)
+  card.dataset.window = id
+  card.dataset.session = session
+  const $ = selector => card.querySelector(selector)
+  const title = $('.title'), expand = $('.expand'), screen = $('.screen')
+  let term, active, tabs, opened = false
+  const viewers = new Map()
+  const editor = $('.rename')
+  const clock = $('time')
+  let clickTimer
+  function rename() {
+    clearTimeout(clickTimer)
+    editor.value = name
+    title.hidden = true
+    editor.hidden = false
+    editor.select()
+    editor.focus()
+  }
+  function endRename() {
+    editor.hidden = true
+    title.hidden = false
+  }
+  editor.onblur = endRename
+  editor.onkeydown = async e=>{
+    e.stopPropagation()
+    if (e.isComposing) return
+    if (e.key==='Escape') { endRename(); title.focus(); return }
+    if (e.key!=='Enter' || !editor.value.trim()) return
+    e.preventDefault()
+    try {
+      name = await board.rename(id,editor.value)
+      endRename()
+      render({active,tabs})
+      title.focus()
+    } catch(error) { $('.error').textContent = error.message }
+  }
+  title.ondblclick = rename
+  title.onkeydown = e=>{
+    if (e.key==='F2' || e.key==='Enter') {
+      e.preventDefault()
+      if (e.key==='F2') rename()
+      else open(undefined,true)
+    }
+  }
+  const hint = $('.shortcut')
+  let prefix = false, confirmation, busy = false
+  function resetKeys() {
+    prefix = false
+    confirmation = null
+    hint.textContent = ''
+  }
+  async function shortcut(action,pane) {
+    busy = true
+    try {
+      const {target,state} = await board.shortcut(id,pane,action)
+      if (target && target!==id) {
+        if (!cards.has(target)) await refreshWindows()
+        const next = cards.get(target)
+        if (!next) throw Error('Window no longer available')
+        const big = card.classList.contains('big')
+        close()
+        if (assignment(target)!==selected) selectBoard(assignment(target))
+        await next.open(undefined,big)
+        return
+      }
+      if (!state && !target) { await refreshWindows(); return }
+      if (state && card.isConnected) render(state)
+      term?.focus()
+    } catch(e) { $('.error').textContent = e.message }
+    finally { busy = false }
+  }
+  // Intercept physical keys before xterm turns them into application/Kitty sequences.
+  function prefixKey(event,block) {
+    const key = event.key
+    const start = event.ctrlKey && !event.metaKey && !event.altKey && key.toLowerCase()==='b'
+    if (!start && !prefix && !confirmation) return false
+    if (['Shift','Control','Meta','Alt'].includes(key)) return false
+    event.preventDefault()
+    event.stopPropagation()
+    if (busy || event.repeat) return true
+    if (confirmation) {
+      const {action,pane} = confirmation
+      resetKeys()
+      if (key.toLowerCase()==='y') shortcut(action,pane)
+    } else if (!prefix) {
+      prefix = true
+      hint.textContent = 'Ctrl+B   % Right   " Below   Arrows / o Pane   n / p / 1–9 Window   x Kill pane   & Kill window'
+    } else {
+      resetKeys()
+      if (start) board.input(block,'\x02\x02')
+      else if (key==='%' || key==='"') shortcut(key==='%'?'right':'below',block)
+      else if (/^[onp0-9]$/.test(key) || key.startsWith('Arrow')) shortcut(key,block)
+      else if (key==='x' || key==='&') {
+        const action = key==='x'?'pane':'window'
+        confirmation = {action,pane:block}
+        const target = action==='pane' ? tabs.find(t=>t.id===block)?.name : `window “${name}” and all its panes`
+        hint.textContent = `Kill ${target}? This ends running programs. (y/n)`
+      } else if (key==='d') {close();title.focus()}
+      else if (key==='?') board.input(block,'\x02?')
+    }
+    return true
+  }
+  for (const handle of [$('.group'),$('section')]) {
+    handle.draggable = true
+    handle.ondragstart = event=>{
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('application/x-rex-window',id)
+      event.dataTransfer.setDragImage(card,14,14)
+    }
+  }
+  function filter() {
+    card.hidden = assignment(id)!==selected
+    if (card.hidden && term) close()
+  }
+  filter()
+  const reply = $('.reply'), form = $('.composer'), message = $('textarea'), target = $('select')
+  const drafts = new Map()
+  let recipient, sending = false
+  function choose(tab) {
+    recipient = {id:tab.id,pid:tab.pid}
+    target.value = tab.id
+    message.value = drafts.get(tab.id) || ''
+    $('.error').textContent = ''
+    message.focus()
+  }
+  function compose() {
+    const eligible = tabs.filter(t=>t.pid)
+    if (!eligible.length || term || sending) return
+    if (!form.hidden) return message.focus()
+    target.replaceChildren(...eligible.map(t=>new Option(t.name,t.id)))
+    form.hidden = false
+    reply.hidden = true
+    choose(eligible.find(t=>t.states.includes('blocked')) || eligible.find(t=>t.id===active) || eligible[0])
+  }
+  function cancel() {
+    if (sending) return
+    form.hidden = true
+    reply.hidden = !tabs.some(t=>t.pid)
+    $('.error').textContent = ''
+    title.focus({preventScroll:true})
+  }
+  message.oninput = ()=>{
+    drafts.set(recipient.id,message.value)
+    $('.error').textContent = ''
+  }
+  target.onchange = ()=>{
+    const tab = tabs.find(t=>t.id===target.value)
+    if (tab) choose(tab)
+  }
+  reply.onclick = compose
+  form.querySelector('button').onclick = cancel
+  card.addEventListener('keydown',e=>{
+    if (term || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key==='Escape' && !form.hidden) cancel()
+    else if (e.target===message && e.key==='Enter' && !e.shiftKey) {
+      e.preventDefault()
+      form.requestSubmit()
+    } else if (form.hidden && e.key.toLowerCase()==='r') {
+      e.preventDefault()
+      compose()
+    }
+  })
+  form.onsubmit = async e=>{
+    e.preventDefault()
+    if (sending || !message.value.trim()) return
+    sending = true
+    for (const el of form.elements) el.disabled = true
+    try {
+      await board.reply(id,recipient.id,recipient.pid,message.value)
+      drafts.delete(recipient.id)
+      message.value = ''
+    } catch(error) { $('.error').textContent = error.message.replace(/^Error invoking remote method 'reply': Error: /,'') }
+    finally {
+      sending = false
+      for (const el of form.elements) el.disabled = false
+      if (!message.value) cancel()
+      else message.focus()
+    }
+  }
+  const doneKey = `done:${id}`
+  const finish = $('.finish')
+  finish.onclick = () => {
+    if (localStorage.getItem(doneKey)) localStorage.removeItem(doneKey)
+    else localStorage.setItem(doneKey,'1')
+    render({active,tabs})
+  }
+  function render(state) {
+    active = state.active
+    tabs = state.tabs
+    if (opened) syncPanes()
+    const finished = Math.max(0,...tabs.map(t=>t.finished))
+    if (finished && summarize(tabs.flatMap(t=>t.states))==='done') {
+      clock.dataset.since = finished
+      clock.title = `Finished ${new Date(finished).toLocaleString()}`
+      age(clock)
+    } else {
+      delete clock.dataset.since
+      clock.textContent = clock.title = ''
+    }
+    if (state.name) name = state.name
+    if (state.group) $('.group').textContent = state.group
+    const done = localStorage.getItem(doneKey)
+    finish.textContent = done ? 'Reopen' : 'Mark done'
+    const ordered = [...tabs].sort((a,b)=>rank(a)-rank(b) || b.updated-a.updated)
+    const lead = ordered[0]
+    card.dataset.rank = lead ? rank(lead) : 3
+    card.dataset.updated = lead?.updated || 0
+    const source = ordered.find(t=>t.lines.length)
+    $('.preview').replaceChildren(...(source?.lines || []).map(line=>{
+      const row = document.createElement('div')
+      row.textContent = line
+      row.title = `${source.name}: ${line}`
+      return row
+    }))
+    reply.hidden = !form.hidden || !tabs.some(t=>t.pid)
+    const working = summarize(tabs.flatMap(t=>t.states)) === 'working'
+    const lane = lanes[done ? 2 : working ? 0 : 1]
+    if (card.parentNode !== lane) {
+      const focused = screen.contains(document.activeElement)
+      lane.append(card)
+      if (focused) term?.focus()
+      count()
+    }
+    sortLane(lane)
+    title.textContent = `${term?'▾':'▸'}  ${name}`
+    title.title = 'Enter to expand · Double-click or F2 to rename'
+    $('span').textContent = tabs.length
+    if (form.hidden) $('.error').textContent = state.error || ''
+    $('.tabs').replaceChildren(...tabs.map(tab => {
+      const button = document.createElement('button')
+      const status = summarize(tab.states)
+      const seen = `seen:${tab.id}`
+      if (localStorage.getItem(seen)===null || (term && tab.id===active)) localStorage.setItem(seen,tab.response)
+      if (tab.response>Number(localStorage.getItem(seen))) {
+        button.classList.add('unread')
+        button.setAttribute('aria-description','Unread response')
+      }
+      button.dataset.state = status
+      button.textContent = status==='idle' ? tab.name : `${tab.name} · ${status==='done' ? 'finished' : status}`
+      button.title = button.textContent
+      button.setAttribute('aria-pressed',tab.id===active)
+      button.onclick = () => open(tab.id)
+      return button
+    }))
+    const current = $('[aria-pressed=true]')
+    if (current) $('.tabs').scrollLeft = current.offsetLeft - $('.tabs').firstChild.offsetLeft
+  }
+  function size(big) {
+    resetKeys()
+    card.classList.toggle('big',big)
+    expand.textContent = big?'Restore':'⤢'
+    expand.title = big?'Restore':'Expand'
+  }
+  function removePane(block) {
+    const viewer = viewers.get(block)
+    board.detach(block)
+    terminals.delete(block)
+    viewers.delete(block)
+    viewer.observer.disconnect()
+    viewer.terminal.dispose()
+    viewer.el.remove()
+  }
+  function close() {
+    opened = false
+    for (const block of viewers.keys()) removePane(block)
+    term = null
+    size(false)
+    render({active,tabs})
+  }
+  function mountPane(block) {
+    const el = document.createElement('div')
+    el.className = 'pane'
+    el.dataset.block = block
+    screen.append(el)
+    const openLink = (_,url)=>board.openLink(url).catch(e=>{ $('.error').textContent = e.message })
+    const terminal = new Terminal({fontFamily:'Menlo, monospace',fontSize:12,theme:{background:'#0a0b0d',cursor:'#adb4ff'},linkHandler:{activate:openLink}})
+    terminal.loadAddon(new WebLinksAddon(openLink))
+    const fit = new FitAddon()
+    terminal.loadAddon(fit)
+    const observer = new ResizeObserver(()=>fit.fit())
+    const viewer = {terminal,observer,el,fit}
+    viewers.set(block,viewer)
+    terminals.set(block,data=>{
+      if (data===null) {
+        removePane(block)
+        if (!viewers.size) close()
+        $('.error').textContent = 'Pane disconnected. Select its tab to reconnect.'
+      } else terminal.write(data)
+    })
+    terminal.open(el)
+    terminal.loadAddon(new ImageAddon({storageLimit:32,enableSizeReports:false}))
+    terminal.onResize(({cols,rows})=>board.resize(block,cols,rows))
+    terminal.onData(data=>board.input(block,data))
+    terminal.textarea.addEventListener('blur',resetKeys)
+    terminal.textarea.addEventListener('focus',()=>{
+      if (active===block) return
+      active = block
+      term = terminal
+      render({active,tabs})
+      board.focusPane(id,block).catch(error=>{ $('.error').textContent = error.message })
+    })
+    terminal.attachCustomKeyEventHandler(event=>{
+      if (event.type!=='keydown') return true
+      if (prefixKey(event,block)) return false
+      if (event.key==='Escape' && !prefix && !confirmation && !event.altKey && !event.shiftKey) {
+        event.preventDefault()
+        queueMicrotask(()=>{ close(); title.focus() })
+        return false
+      }
+      if (event.altKey || !(event.metaKey || (event.ctrlKey && event.shiftKey))) return true
+      const key = event.key.toLowerCase()
+      if (key!=='c' && key!=='v') return true
+      event.preventDefault()
+      if (key==='c') {
+        if (terminal.hasSelection()) board.copy(terminal.getSelection())
+      } else {
+        resetKeys()
+        board.paste(block).catch(error=>{ $('.error').textContent = error.message })
+      }
+      return false
+    })
+    return viewer
+  }
+  function syncPanes() {
+    const layer = tabs.find(t=>t.id===active)?.layer
+    const visible = tabs.filter(t=>t.layer===layer)
+    for (const block of viewers.keys()) if (!visible.some(t=>t.id===block)) removePane(block)
+    for (const tab of visible) {
+      const existing = viewers.get(tab.id)
+      const {terminal,el,observer,fit} = existing || mountPane(tab.id)
+      const [x,y,w,h] = tab.rect
+      Object.assign(el.style,{left:`${100*x}%`,top:`${100*y}%`,width:`${100*w}%`,height:`${100*h}%`})
+      if (!existing) {
+        fit.fit()
+        board.attach(id,tab.id,terminal.cols,terminal.rows)
+        observer.observe(el)
+      }
+    }
+    term = viewers.get(active)?.terminal
+    if (!term) { opened = false; size(false) }
+  }
+  async function open(block,big=false) {
+    try {
+      const state = await board.change(id,block)
+      if (!card.isConnected || card.hidden) return
+      if (!state.tabs.some(t=>t.id===state.active)) throw Error('Select a terminal pane.')
+      if (big) size(true)
+      opened = true
+      render(state)
+      term.focus()
+    } catch(e) { $('.error').textContent = e.message }
+  }
+  title.onclick = e=>{
+    clearTimeout(clickTimer)
+    if (e.detail<2) clickTimer = setTimeout(()=>term ? close() : open(),280)
+  }
+  $('.add').onclick = () => open(null)
+  expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
+  return {render,filter,open,expand:()=>open(undefined,true),back(){close();title.focus()},remove(){close();card.remove()},
+    update(block,info) {
+      const tab = tabs.find(t=>t.id===block)
+      if (tab && (!info.updated || info.updated>=tab.updated)) {
+        Object.assign(tab,info,{response:Math.max(tab.response,info.response)})
+        render({active,tabs})
+      }
+    }}
+}
+board.output((block,data)=>terminals.get(block)?.(data))
+const changes = new Map()
+board.status((block,states)=>{
+  if (refresh.disabled) changes.set(block,states)
+  for (const card of cards.values()) card.update(block,states)
+})
+board.refresh(()=>refresh.click())
+const refresh = document.querySelector('#refresh')
+async function refreshWindows() {
+  refresh.disabled = true
+  try {
+    const items = await board.list()
+    for (const [id,card] of cards) if (!items.some(s=>s.id===id)) {card.remove();cards.delete(id)}
+    for (const state of items) {
+      for (const tab of state.tabs) if (changes.has(tab.id)) Object.assign(tab,changes.get(tab.id))
+      if (!cards.has(state.id)) cards.set(state.id,create(state))
+      cards.get(state.id).render(state)
+    }
+    document.querySelector('#total').textContent = items.length
+    document.querySelector('.error').textContent = ''
+    count()
+  } catch(e) { document.querySelector('.error').textContent = e.message }
+  finally { changes.clear(); refresh.disabled = false }
+}
+refresh.onclick = refreshWindows
+refresh.click()

@@ -1,0 +1,60 @@
+--- a/src/attach.rs
++++ b/src/attach.rs
+@@ -69,3 +69,4 @@
+     /// changes, so a block named on the command line stays on screen until then.
+     focus: Option<String>,
++    pinned: bool,
+     target: watch::Sender<String>,
+@@ -134,2 +135,3 @@
+         focus: target::focused_block(&attached["view"]).ok(),
++        pinned: block.is_some(),
+         target,
+@@ -273,2 +275,5 @@
+     async fn follow_focus(&mut self) -> Result<()> {
++        if self.pinned {
++            return Ok(());
++        }
+         let view = self.view().await?;
+@@ -310,2 +315,5 @@
+     async fn block_ended(&mut self, reason: String) -> Option<Exit> {
++        if self.pinned {
++            return Some(Exit::Ended(reason));
++        }
+         let next = match self.view().await {
+@@ -440,10 +448,16 @@
+-/// The terminal's screen, scrollback and state as escape sequences, reading
+-/// every part of a result too large for one reply.
++/// Fetch a bounded VT tail. Begin on a complete row, never inside an escape.
+ pub async fn format_vt(ctl: &Control, sid: &str, bid: &str) -> Result<String> {
+-    let r = ctl.block_method(sid, bid, "format", format_args()).await?;
++    let mut args = format_args();
++    args["max_bytes"] = json!(16384);
++    let r = ctl.block_method(sid, bid, "format", args).await?;
+     let mut content = r["content"].as_str().unwrap_or_default().to_owned();
+     if let Some(id) = r["id"].as_u64() {
++        let start = r["total"].as_u64().unwrap_or(0).saturating_sub(65536);
++        if start > 0 {
++            content.clear();
++        }
++        let mut offset = start + content.len() as u64;
+         loop {
+             let part = ctl
+                 .block_method(
+                     sid,
+@@ -452,6 +466,7 @@
+-                    json!({"id": id, "offset": content.len(), "max_bytes": FORMAT_MAX_BYTES}),
++                    json!({"id": id, "offset": offset, "max_bytes": FORMAT_MAX_BYTES}),
+                 )
+                 .await?;
+             let data = part["data"].as_str().unwrap_or_default();
++            offset += data.len() as u64;
+             content.push_str(data);
+             if part["eof"].as_bool().unwrap_or(true) || data.is_empty() {
+@@ -459,4 +474,7 @@
+             }
+         }
++        if start > 0 && let Some(n) = content.find('\n') {
++            content.drain(..=n);
++        }
+     }
+     Ok(content)
