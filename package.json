@@ -9,6 +9,7 @@
     "start": "sh setup.sh && electron .",
     "package": "sh setup.sh && sh package.sh",
     "test:navigation": "sh setup.sh && node navigation-smoke.cjs",
+    "test:tailnet": "sh setup.sh && node tailnet-smoke.cjs",
     "test": "sh setup.sh && node smoke.cjs",
     "test:images": "sh setup.sh && node images-smoke.cjs"
   },

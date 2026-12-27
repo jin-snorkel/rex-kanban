@@ -4,6 +4,9 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#010102;color:#f7f8f8;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color-scheme:dark}header,section,nav,h2{display:flex;align-items:center;gap:6px}header{height:41px;padding:0 16px;border-bottom:1px solid #23252a;background:#0a0b0d}strong{font:600 14px Menlo;color:#919cff}span{color:#92949e;font-size:12px;font-weight:400}header button{margin-left:auto}main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:10px 14px}article{min-height:calc(100vh - 62px)}h2{font-size:13px;font-weight:500;margin:0;height:30px;padding:0 5px}h2:before{content:'';width:9px;height:9px;border-radius:50%;border:2px solid #808cf8}article:nth-child(2) h2:before{border-color:#e1b15d}article:last-child h2:before{border-color:#659b88;background:#659b88}.card{background:#141518;border:1px solid #292a30;border-radius:7px;margin:5px 0;overflow:hidden}.card:focus-within{border-color:#5e6ad2}section{cursor:grab;padding:4px 7px 0}button,select{border:0;background:transparent;color:#abaeba;font:inherit;cursor:pointer;padding:4px 6px;border-radius:4px}button:hover,select:hover{background:#26282e;color:white}select{margin-left:auto;width:22px;color:#999ba5}button.title{text-align:left;color:#f1f2f4;font-weight:550;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}nav{padding:2px 7px 5px;gap:2px}.tabs{display:flex;overflow:auto;white-space:nowrap;scrollbar-width:thin;flex:1;gap:2px}.tabs button{max-width:185px;text-overflow:ellipsis;overflow:hidden;flex:none;font-size:12px}button[aria-pressed=true]{color:#bdc3ff;background:#252840}.add{font-size:17px;padding:0 5px}.screen:not(:empty){height:245px;padding:6px;background:#0a0b0d}.big{position:fixed;inset:6px;z-index:2;display:flex;flex-direction:column}.big .screen:not(:empty){flex:1;min-height:0}.error:not(:empty){color:#ffb184;padding:5px;overflow-wrap:anywhere}article.over{outline:1px solid #5e6ad2}@media(max-width:800px){main{display:block;padding:6px}article{min-height:36px}}
 .finish{font-size:12px;white-space:nowrap}
+.finish[aria-keyshortcuts]::after,#create::after{font-size:10px;margin-left:5px}
+.finish[aria-keyshortcuts]::after{content:'⌘D';color:#92949e}
+#create::after{content:'⌘N';color:#eef0ff}
 .shortcut:not(:empty){padding:5px 10px;color:#ffce84;background:#312718;font-size:12px}
 .group{padding:6px 10px 0;color:#999ca8;font-size:11px}section{padding-top:0;cursor:default}.expand{margin-left:auto}
 .tabs button[data-state=blocked],.tabs button[data-state=error]{color:#ffbd63}.tabs button[data-state=working]{color:#a8b3ff}.tabs button[data-state=done]{color:#88ceaf}
@@ -48,13 +51,36 @@ time{white-space:nowrap;font-size:11px;color:#b2b5c0}
 #newCard .error{text-align:left}
 .title{scroll-margin-top:45px}
 .card{scroll-margin-top:42px}
+.closed{padding:8px 12px;overflow-wrap:anywhere;color:#abaeba}
+.closed button{float:right}
+#finishWindow p{overflow-wrap:anywhere}
+#finishWindow button[value=close]{color:#ff968b}
+#peek{width:min(880px,88vw);padding:14px}
+#peek pre{margin:10px 0 0;max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 Menlo,monospace;color:#ddd}
+#peek::backdrop{background:#0008}
+header #remote{margin-left:0}
+#tailnet{width:min(390px,85vw)}
+#tailnet form{display:grid;gap:12px}
+#tailnet input{display:block;width:100%;margin-top:6px}
 </style></head><body>
-<header><img src="assets/icon.png" alt="" width="28" height="28"><b></b> / Windows <span id="total"></span><button id="refresh">Refresh</button></header>
-<nav id="boards" aria-label="Boards"><button id="create" title="New card (⌘N)">+ New card</button><div id="names"></div><button id="new">+ New board</button></nav>
+<header><img src="assets/icon.png" alt="" width="28" height="28"><b></b> / Windows <span id="total"></span><button id="refresh">Refresh</button><button id="remote">Tailscale</button></header>
+<nav id="boards" aria-label="Boards"><button id="create" aria-keyshortcuts="Meta+N">+ New card</button><div id="names"></div><button id="new">+ New board</button></nav>
 <dialog><form><label>Board name<input required maxlength="40" autocomplete="off" autofocus></label><div><button type="button">Cancel</button> <button type="submit">Create</button></div></form></dialog>
 <div class="error" role="alert"></div>
+<dialog id="finishWindow"><form method="dialog">
+<b>Mark done and close window?</b><p></p>
+Closing ends all running programs in every pane of this window. You can’t reopen it.
+<div><button value="close" autofocus>Close window</button><button value="cancel">Cancel</button></div>
+</form></dialog>
+<dialog id="peek"><b></b><pre></pre></dialog>
+<dialog id="tailnet"><form>
+<label>Rex Tailscale HTTPS address<input name="address" placeholder="https://rex.tail1234.ts.net" required autofocus></label>
+<span>On the remote host, run <code>rex server tailscale pair --json</code>.</span>
+<div class="error" role="alert"></div><div><button type="button" id="disconnect">Disconnect</button><button type="button" id="cancelHost">Cancel</button><button type="submit">Connect</button></div>
+</form></dialog>
 <dialog id="newCard"><form>
-<label>Window name<input name="label" maxlength="128" required autofocus></label>
+<label>Window name (optional)<input name="label" maxlength="128" placeholder="Automatic" autofocus></label>
+<label hidden>Host<select name="host"></select></label>
 <label>Rex session<select name="session"></select></label>
 <label>Launch<select name="program"><option>Shell</option><option>OMP</option></select></label>
 <button type="button" id="browse">Browse</button><label>Working directory<input name="directory" placeholder="Session default"></label>

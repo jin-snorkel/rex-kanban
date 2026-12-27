@@ -5,20 +5,56 @@ const cards = new Map()
 const names = document.querySelector('#names')
 const dialog = document.querySelector('dialog')
 const input = dialog.querySelector('input')
-const boards = JSON.parse(localStorage.getItem('boards') || '["Main"]')
-let selected = Number(localStorage.getItem('selectedBoard'))
-const assignment = id => Number(localStorage.getItem(`board:${id}`))
+const saved = {...board.state}
+function save(key,value) {
+  const next = value===null ? null : String(value)
+  if ((saved[key] ?? null)===next) return
+  board.save(key,next)
+  if (next===null) delete saved[key]
+  else saved[key] = next
+}
+const boards = JSON.parse(saved.boards)
+let selected = Number(saved.selectedBoard || 0)
+const assignment = id => Number(saved[`board:${id}`] || 0)
+const confirmationDialog = document.querySelector('#finishWindow')
+function showHistory() {
+  for (const el of lanes[2].querySelectorAll('.closed')) el.remove()
+  for (const key of Object.keys(saved)) {
+    if (!key.startsWith('closed:')) continue
+    const id = key.slice(7)
+    if (assignment(id)!==selected) continue
+    const {name,group,at} = JSON.parse(saved[key])
+    const row = document.createElement('div')
+    row.className = 'card closed'
+    row.dataset.rank = 0
+    row.dataset.updated = at
+    row.title = `${group} · Closed ${new Date(at).toLocaleString()}`
+    const remove = document.createElement('button')
+    remove.textContent = 'Dismiss'
+    remove.onclick = ()=>{
+      save(key,null)
+      save(`board:${id}`,null)
+      row.remove()
+      count()
+    }
+    row.append(remove,name)
+    lanes[2].append(row)
+  }
+  sortLane(lanes[2])
+}
 function count() {
   lanes.forEach(el => el.querySelector('span').textContent = el.querySelectorAll('.card:not([hidden])').length)
   const totals = boards.map(()=>0)
   for (const id of cards.keys()) totals[assignment(id)]++
+  for (const key of Object.keys(saved)) if (key.startsWith('closed:')) totals[assignment(key.slice(7))]++
   totals.forEach((n,i)=>names.children[i].querySelector('span').textContent=n)
 }
 function selectBoard(index) {
   selected = index
-  localStorage.setItem('selectedBoard',index)
+  save('selectedBoard',index)
   Array.from(names.children).forEach((button,i)=>button.setAttribute('aria-pressed',i===index))
   for (const card of cards.values()) card.filter()
+  showHistory()
   count()
   names.children[index].scrollIntoView({inline:'nearest',block:'nearest'})
   window.scrollTo(0,0)
@@ -40,7 +76,7 @@ function addTab(name,index) {
     button.classList.remove('over')
     const id = event.dataTransfer.getData('application/x-rex-window')
     if (!cards.has(id) || assignment(id)===index) return
-    localStorage.setItem(`board:${id}`,index)
+    save(`board:${id}`,index)
     cards.get(id).filter()
     count()
   }
@@ -60,19 +96,91 @@ dialog.querySelector('form').onsubmit = event=>{
     return
   }
   boards.push(name)
-  localStorage.setItem('boards',JSON.stringify(boards))
+  save('boards',JSON.stringify(boards))
   addTab(name,boards.length-1)
   dialog.close()
   selectBoard(boards.length-1)
 }
+const peek = document.querySelector('#peek')
+let peekTimer, peekWindow
+function showPeek(card) {
+  const id = card.dataset.window
+  const text = peek.querySelector('pre')
+  peekWindow = id
+  peek.querySelector('b').textContent = card.querySelector('.title').textContent
+  text.textContent = 'Loading…'
+  peek.showModal()
+  async function update() {
+    try {
+      const output = await board.peek(id)
+      if (!peek.open || peekWindow!==id) return
+      if (output!==text.textContent) {
+        text.textContent = output
+        text.scrollTop = text.scrollHeight
+      }
+      peekTimer = setTimeout(update,1000)
+    } catch(error) { if (peekWindow===id) text.textContent = error.message }
+  }
+  update()
+}
+function endPeek() {
+  peekWindow = null
+  clearTimeout(peekTimer)
+  peek.close()
+}
+window.addEventListener('keyup',e=>{if (peek.open && e.key===' ') {e.preventDefault();endPeek()}})
+window.addEventListener('blur',()=>{if (peek.open) endPeek()})
+peek.oncancel = endPeek
+const hostButton = document.querySelector('#remote')
+const tailnet = document.querySelector('#tailnet')
+const hostForm = tailnet.querySelector('form')
+let host = saved.tailnet || ''
+function hostLabel() {
+  hostButton.textContent = host ? new URL(host).hostname.split('.')[0] : 'Tailscale'
+  hostButton.title = host || 'Connect a remote Rex server'
+}
+hostLabel()
+hostButton.onclick = ()=>{
+  hostForm.elements.address.value = host
+  document.querySelector('#disconnect').hidden = !host
+  tailnet.querySelector('.error').textContent = ''
+  tailnet.showModal()
+}
+document.querySelector('#cancelHost').onclick = ()=>tailnet.close()
+async function connect(address) {
+  const submit = hostForm.querySelector('[type=submit]')
+  if (submit.disabled) return
+  submit.disabled = true
+  try {
+    host = await board.host(address)
+    save('tailnet',host)
+    hostLabel()
+    tailnet.close()
+    await refreshWindows()
+  } catch(error) { tailnet.querySelector('.error').textContent = error.message }
+  finally { submit.disabled = false }
+}
+hostForm.onsubmit = e=>{e.preventDefault();connect(hostForm.elements.address.value.trim())}
+document.querySelector('#disconnect').onclick = ()=>connect('')
 const newCard = document.querySelector('#newCard')
 const fields = newCard.querySelector('form').elements
 const createButton = document.querySelector('#create')
 createButton.onclick = async()=>{
+  const previous = document.activeElement.closest('.card')?.dataset.session || saved.lastSession
   const sessions = await board.sessions()
-  fields.session.replaceChildren(...sessions.map(s=>new Option(s.label || s.session_id.slice(-8),s.session_id)),new Option('New session with same name',''))
-  const previous = document.activeElement.closest('.card')?.dataset.session || localStorage.lastSession
-  if (sessions.some(s=>s.session_id===previous)) fields.session.value = previous
+  fields.host.parentElement.hidden = !host
+  fields.host.replaceChildren(new Option('Local',''))
+  if (host) fields.host.add(new Option(new URL(host).hostname,host))
+  fields.host.value = sessions.find(s=>s.session_id===previous)?.host || ''
+  fields.host.onchange = ()=>{
+    const items = sessions.filter(s=>s.host===fields.host.value)
+    fields.session.replaceChildren(...items.map(s=>new Option(s.label || s.session_id.slice(-8),s.session_id)),new Option('New session',''))
+    if (items.some(s=>s.session_id===previous)) fields.session.value = previous
+    fields.directory.value = ''
+    fields.directory.placeholder = fields.host.value ? 'Absolute remote path or default' : 'Session default'
+    document.querySelector('#browse').hidden = !!fields.host.value
+  }
+  fields.host.onchange()
   fields.label.value = ''
   newCard.querySelector('.error').textContent = ''
   newCard.showModal()
@@ -89,9 +197,9 @@ newCard.querySelector('form').onsubmit = async e=>{
   submit.disabled = true
   try {
     const session = fields.session.value
-    const id = await board.createWindow({session,label:fields.label.value,directory:fields.directory.value,omp:fields.program.value==='OMP'})
-    localStorage.lastSession = session
-    localStorage.setItem(`board:${id}`,selected)
+    const id = await board.createWindow({session,host:fields.host.value,label:fields.label.value,directory:fields.directory.value,omp:fields.program.value==='OMP'})
+    save('lastSession',session)
+    save(`board:${id}`,selected)
     newCard.close()
     document.querySelector('.big .expand')?.click()
     await refreshWindows()
@@ -100,11 +208,11 @@ newCard.querySelector('form').onsubmit = async e=>{
   finally { submit.disabled = false }
 }
 document.addEventListener('keydown',e=>{
-  if (e.metaKey && e.key.toLowerCase()==='n' && !document.querySelector('dialog[open]')) {
-    e.preventDefault()
-    createButton.click()
-  }
-})
+  if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.key.toLowerCase()!=='n') return
+  e.preventDefault()
+  e.stopPropagation()
+  if (!e.repeat && !document.querySelector('dialog[open]')) createButton.click()
+},true)
 const priority = ['blocked','error','working','done']
 const summarize = states => priority.find(s=>states.includes(s)) || 'idle'
 function rank(tab) {
@@ -131,7 +239,7 @@ document.addEventListener('keydown',e=>{
   }
   if (!e.key.startsWith('Arrow')) return
   const current = e.target.closest('.card')
-  const columns = lanes.map(lane=>[...lane.querySelectorAll('.card:not([hidden])')].sort((a,b)=>a.style.order-b.style.order))
+  const columns = lanes.map(lane=>[...lane.querySelectorAll('.card:not([hidden],.closed)')].sort((a,b)=>a.style.order-b.style.order))
   const across = e.key==='ArrowLeft'||e.key==='ArrowRight'
   const step = e.key==='ArrowLeft'||e.key==='ArrowUp'?-1:1
   const col = columns.findIndex(items=>items.includes(current))
@@ -151,6 +259,7 @@ document.addEventListener('keydown',e=>{
   }
 })
 function create({id,name,session}) {
+  let rexName = name
   const card = document.querySelector('template').content.firstElementChild.cloneNode(true)
   card.dataset.window = id
   card.dataset.session = session
@@ -181,7 +290,7 @@ function create({id,name,session}) {
     if (e.key!=='Enter' || !editor.value.trim()) return
     e.preventDefault()
     try {
-      name = await board.rename(id,editor.value)
+      rexName = await board.rename(id,editor.value)
       endRename()
       render({active,tabs})
       title.focus()
@@ -189,6 +298,11 @@ function create({id,name,session}) {
   }
   title.ondblclick = rename
   title.onkeydown = e=>{
+    if (e.key===' ' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault()
+      if (!e.repeat) showPeek(card)
+      return
+    }
     if (e.key==='F2' || e.key==='Enter') {
       e.preventDefault()
       if (e.key==='F2') rename()
@@ -332,11 +446,44 @@ function create({id,name,session}) {
   }
   const doneKey = `done:${id}`
   const finish = $('.finish')
+  function markDone() {
+    clearTimeout(clickTimer)
+    if (finish.disabled || confirmationDialog.open) return
+    const group = $('.group').textContent
+    confirmationDialog.querySelector('p').textContent = `${group} · ${name}`
+    confirmationDialog.returnValue = ''
+    confirmationDialog.onclose = async()=>{
+      if (confirmationDialog.returnValue!=='close' || !card.isConnected) return
+      finish.disabled = true
+      try {
+        await board.finish(id,session)
+      } catch(error) {
+        finish.disabled = false
+        $('.error').textContent = error.message
+        return
+      }
+      save(`closed:${id}`,JSON.stringify({name,group,at:Date.now()}))
+      save(doneKey,null)
+      cards.get(id)?.remove()
+      cards.delete(id)
+      showHistory()
+      count()
+      await refreshWindows()
+    }
+    confirmationDialog.showModal()
+  }
   finish.onclick = () => {
-    if (localStorage.getItem(doneKey)) localStorage.removeItem(doneKey)
-    else localStorage.setItem(doneKey,'1')
+    if (!saved[doneKey]) return markDone()
+    save(doneKey,null)
     render({active,tabs})
   }
+  card.addEventListener('keydown',e=>{
+    if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.key.toLowerCase()!=='d') return
+    if (!screen.contains(e.target) && e.target.matches('input,textarea,select')) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!e.repeat) markDone()
+  },true)
   function render(state) {
     active = state.active
     tabs = state.tabs
@@ -350,10 +497,16 @@ function create({id,name,session}) {
       delete clock.dataset.since
       clock.textContent = clock.title = ''
     }
-    if (state.name) name = state.name
-    if (state.group) $('.group').textContent = state.group
-    const done = localStorage.getItem(doneKey)
+    if (state.name) rexName = state.name
+    name = rexName
+    if (rexName===`Window ${id.slice(-8)}`) {
+      name = tabs.find(t=>t.id===active)?.ompTitle || tabs.find(t=>t.ompTitle)?.ompTitle || rexName
+    }
+    if (state.group) $('.group').textContent = state.host ? `${new URL(state.host).hostname} · ${state.group}` : state.group
+    const done = saved[doneKey]
     finish.textContent = done ? 'Reopen' : 'Mark done'
+    if (done) finish.removeAttribute('aria-keyshortcuts')
+    else finish.setAttribute('aria-keyshortcuts','Meta+D')
     const ordered = [...tabs].sort((a,b)=>rank(a)-rank(b) || b.updated-a.updated)
     const lead = ordered[0]
     card.dataset.rank = lead ? rank(lead) : 3
@@ -376,15 +529,15 @@ function create({id,name,session}) {
     }
     sortLane(lane)
     title.textContent = `${term?'▾':'▸'}  ${name}`
-    title.title = 'Enter to expand · Double-click or F2 to rename'
+    title.title = 'Hold Space to peek · Enter to expand · Double-click or F2 to rename'
     $('span').textContent = tabs.length
     if (form.hidden) $('.error').textContent = state.error || ''
     $('.tabs').replaceChildren(...tabs.map(tab => {
       const button = document.createElement('button')
       const status = summarize(tab.states)
       const seen = `seen:${tab.id}`
-      if (localStorage.getItem(seen)===null || (term && tab.id===active)) localStorage.setItem(seen,tab.response)
-      if (tab.response>Number(localStorage.getItem(seen))) {
+      if (saved[seen]===undefined || (term && tab.id===active)) save(seen,tab.response)
+      if (tab.response>Number(saved[seen])) {
         button.classList.add('unread')
         button.setAttribute('aria-description','Unread response')
       }
@@ -529,7 +682,7 @@ const refresh = document.querySelector('#refresh')
 async function refreshWindows() {
   refresh.disabled = true
   try {
-    const items = await board.list()
+    const {items,warning} = await board.list()
     for (const [id,card] of cards) if (!items.some(s=>s.id===id)) {card.remove();cards.delete(id)}
     for (const state of items) {
       for (const tab of state.tabs) if (changes.has(tab.id)) Object.assign(tab,changes.get(tab.id))
@@ -537,10 +690,14 @@ async function refreshWindows() {
       cards.get(state.id).render(state)
     }
     document.querySelector('#total').textContent = items.length
-    document.querySelector('.error').textContent = ''
+    document.querySelector('.error').textContent = warning
     count()
   } catch(e) { document.querySelector('.error').textContent = e.message }
   finally { changes.clear(); refresh.disabled = false }
 }
 refresh.onclick = refreshWindows
-refresh.click()
+if (host) board.host(host).then(refreshWindows).catch(async error=>{
+  await refreshWindows()
+  document.querySelector('.error').textContent = error.message
+})
+else refresh.click()

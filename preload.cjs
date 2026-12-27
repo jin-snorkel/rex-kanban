@@ -1,6 +1,11 @@
 const {contextBridge,ipcRenderer:ipc} = require('electron')
 contextBridge.exposeInMainWorld('board', {
   name:ipc.sendSync('appName'),
+  state:ipc.sendSync('loadState'),
+  save:(key,value)=>ipc.sendSync('saveState',key,value),
+  finish:(id,session)=>ipc.invoke('finish',id,session),
+  peek:id=>ipc.invoke('peek',id),
+  host:address=>ipc.invoke('host',address),
   list:()=>ipc.invoke('list'), change:(id,block)=>ipc.invoke('change',id,block),
   shortcut:(id,pane,action)=>ipc.invoke('shortcut',id,pane,action),
   openLink:text=>ipc.invoke('openLink',text),

@@ -7,7 +7,7 @@ const pty = require('node-pty')
 const {productName} = require('./package.json')
 app.setName(productName)
 ipcMain.on('appName',event=>{ event.returnValue = productName })
-if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData',path.join(app.getPath('appData'),productName))
+if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData',path.join(app.getPath('appData'),'Rex Kanban'))
 const icon = path.join(__dirname,'assets/icon.png')
 // Finder does not inherit the shell's PATH.
 const env = {...process.env,TERM:'xterm-256color',PATH:[
@@ -17,7 +17,19 @@ const env = {...process.env,TERM:'xterm-256color',PATH:[
 ].join(path.delimiter)}
 delete env.REX_SESSION
 delete env.REX_BLOCK
-const rex = async (...args) => (await exec('rex',args,{env})).stdout
+const {connectTailnet} = require('./tailnet.cjs')
+delete env.REXA_SERVER
+delete env.REX_SERVER
+let remote
+const routes = new Map()
+function route(session) {
+  const host = routes.get(session)
+  if (host===undefined || (host && host!==remote)) throw Error('Host disconnected. Refresh the board.')
+  return host
+}
+const flags = host=>host ? ['-S',host.socket,'--autostart=false'] : []
+const run = async (host,...args)=>(await exec('rex',[...flags(host),...args],{env})).stdout
+const rex = (...args)=>run(route(args[0]==='session'?args[2]:args[args.indexOf('-s')+1]),...args)
 const json = async (...args) => JSON.parse(await rex(...args,'--json'))
 const streams = new Map(), watchers = new Map(), windows = new Map()
 let win
@@ -52,9 +64,11 @@ async function status(session,block) {
   const agent = records.find(r=>r.effective_app==='omp' && r.owner?.name==='omp')
   const updated = Math.max(0,...records.map(r=>Date.parse(r.updated_at)))
   const response = Math.max(0,...records.filter(r=>['blocked','error','done'].includes(r.state)).map(r=>Date.parse(r.updated_at)))
-  const lines = await screenLines(session,block)
+  const [lines,title] = await Promise.all([screenLines(session,block),
+    agent && !agent.title ? call(session,block,'title').catch(()=>null) : null])
+  const ompTitle = agent?.title?.trim() || (title?.owner?.name==='omp' && title.owner.pid===agent.owner.pid ? title.title.trim() : '')
   const finished = Math.max(0,...records.filter(r=>r.state==='done').map(r=>Date.parse(r.updated_at)))
-  return {states:records.map(r=>r.state),updated,response,finished,pid:agent?.owner.pid,lines:preview(lines)}
+  return {states:records.map(r=>r.state),updated,response,finished,pid:agent?.owner.pid,ompTitle,lines:preview(lines)}
 }
 async function checkAgent(session,block,pid) {
   const [{foreground},{records},{modes}] = await Promise.all(['process','program_status','modes'].map(m=>call(session,block,m)))
@@ -75,7 +89,7 @@ ipcMain.handle('reply',async(_,id,block,pid,text)=>{
   await checkAgent(session,block,pid)
   const payload = JSON.stringify({block_id:block,event:{type:'paste',payload:{text}}})
   await new Promise((resolve,reject)=>{
-    const child = execFile('rex',['api','call','-s',session,'block.event','-'],{env},err=>err?reject(Error('Paste failed. Check the pane.')):resolve())
+    const child = execFile('rex',[...flags(route(session)),'api','call','-s',session,'block.event','-'],{env},err=>err?reject(Error('Paste failed. Check the pane.')):resolve())
     child.stdin.on('error',reject)
     child.stdin.end(payload)
   })
@@ -84,12 +98,12 @@ ipcMain.handle('reply',async(_,id,block,pid,text)=>{
 })
 function watch(session) {
   if (watchers.has(session)) return
-  const child = spawn('rex',['events','-s',session,'--json'],{env,stdio:['ignore','pipe','ignore']})
+  const child = spawn('rex',[...flags(route(session)),'events','-s',session,'--json'],{env,stdio:['ignore','pipe','ignore']})
   watchers.set(session,child)
   const pending = new Map()
   createInterface({input:child.stdout}).on('line',line=>{
     const event = JSON.parse(line).payload?.event
-    if (event?.type!=='block_event' || event.payload.name!=='program_status_changed') return
+    if (event?.type!=='block_event' || !['program_status_changed','title_changed'].includes(event.payload.name)) return
     const block = event.payload.block_id
     clearTimeout(pending.get(block))
     pending.set(block,setTimeout(async()=>{
@@ -116,9 +130,13 @@ function watch(session) {
 function leaves(node) {
   return node.split ? [...leaves(node.split.before),...leaves(node.split.after)] : [node]
 }
+async function sessionWindows(session) {
+  // Rex omits windows after the last window closes, but the session is reusable.
+  return (await json('session','inspect',session)).windows ?? []
+}
 async function view({session_id:session,label},only) {
+  const items = await sessionWindows(session)
   watch(session)
-  const {windows:items} = await json('session','inspect',session)
   return Promise.all(items.filter(w=>!only || w.window_id===only).map(async w=>{
     const panes = w.layers.flatMap((layer,index)=>{
       const blocks = new Map(layer.blocks.map(b=>[b.block_id,b]))
@@ -129,36 +147,80 @@ async function view({session_id:session,label},only) {
     })
     const tabs = await Promise.all(panes.map(async (b,j)=>({id:b.block_id,rect:b.rect,layer:b.layer,
       name:b.label && b.label!=='shell'?b.label:`Pane ${j+1}`,...await status(session,b.block_id)})))
-    return {id:w.window_id,session,group:label || session.slice(-8),name:w.label,active:w.focused_block_id,tabs}
+    const host = route(session)?.address || ''
+    return {id:w.window_id,session,host,group:label || session.slice(-8),name:w.label,active:w.focused_block_id,tabs}
   }))
 }
+ipcMain.handle('finish',async(_,id,session)=>{
+  const item = windows.get(id)
+  if (!item || item.session!==session) throw Error('Window changed. Refresh the board.')
+  await rex('window','close','-s',session,id)
+  windows.delete(id)
+  for (const tab of item.tabs) detach(tab.id)
+})
+ipcMain.handle('peek',async(_,id)=>{
+  const item = windows.get(id)
+  if (!item?.tabs.length) throw Error('No terminal available')
+  const block = item.tabs.find(t=>t.id===item.active) || item.tabs[0]
+  return (await screenLines(item.session,block.id)).slice(-60).join('\n').trimEnd().replace(/(?:\u{10eeee}\p{M}*)+/gu,'[Image]')
+})
+ipcMain.handle('host',async(_,address)=>{
+  if (address===remote?.address) return address
+  const next = address ? await connectTailnet(address) : null
+  if (next) {
+    try { await run(next,'--timeout','5s','ls','--json') }
+    catch { next.close(); throw Error('Cannot reach Rex. Check the Tailscale address, login and access rules.') }
+  }
+  remote?.close()
+  remote = next
+  return next?.address || ''
+})
+async function sessionsFor(host) {
+  const {sessions} = JSON.parse(await run(host,'ls','--json'))
+  if (host && host!==remote) throw Error('Host changed.')
+  return sessions.map(s=>({...s,host:host?.address || '',server:host}))
+}
 ipcMain.handle('list',async()=>{
-  const {sessions} = await json('ls')
+  const endpoints = remote ? [null,remote] : [null]
+  const results = await Promise.allSettled(endpoints.map(sessionsFor))
+  const sessions = results.flatMap(r=>r.status==='fulfilled'?r.value:[])
+  if (new Set(sessions.map(s=>s.session_id)).size!==sessions.length) throw Error('Duplicate sessions. Is this the same Rex server?')
+  routes.clear()
+  for (const s of sessions) routes.set(s.session_id,s.server)
   for (const [id,child] of watchers) if (!sessions.some(s=>s.session_id===id)) {watchers.delete(id);child.kill()}
-  const result = (await Promise.all(sessions.map(s=>view(s)))).flat()
+  const views = await Promise.allSettled(sessions.map(s=>view(s)))
+  const result = views.flatMap(r=>r.status==='fulfilled'?r.value:[])
+  const warning = [...results,...views].filter(r=>r.status==='rejected').map(r=>r.reason.message).join(' · ')
   windows.clear()
   for (const item of result) windows.set(item.id,item)
   const live = new Set(result.flatMap(w=>w.tabs.map(t=>t.id)))
   for (const block of streams.keys()) if (!live.has(block)) detach(block)
-  return result
+  return {items:result,warning}
 })
-ipcMain.handle('sessions',async()=> (await json('ls')).sessions)
+ipcMain.handle('sessions',async()=>{
+  const results = await Promise.allSettled((remote?[null,remote]:[null]).map(sessionsFor))
+  return results.flatMap(r=>r.status==='fulfilled'?r.value.map(({session_id,label,host})=>({session_id,label,host})):[])
+})
 ipcMain.handle('directory',async()=>{
   const result = await dialog.showOpenDialog(win,{properties:['openDirectory']})
   return result.filePaths[0]
 })
-ipcMain.handle('createWindow',async(_,{session,label,directory,omp})=>{
+ipcMain.handle('createWindow',async(_,{session,label,directory,omp,host})=>{
+  const server = host ? remote : null
+  if (host && server?.address!==host) throw Error('Remote host disconnected.')
   const name = label.trim()
-  if (!name || name.startsWith('-') || name.length>128) throw Error('Use a name that does not begin with a dash.')
-  const cwd = directory.trim().replace(/^~(?=\/|$)/,app.getPath('home'))
+  if (name.startsWith('-') || name.length>128) throw Error('Use a name that does not begin with a dash.')
+  const cwd = host ? directory.trim() : directory.trim().replace(/^~(?=\/|$)/,app.getPath('home'))
   if (cwd && !path.isAbsolute(cwd)) throw Error('Choose a directory or enter an absolute path.')
-  const args = session ? ['window','new','-s',session] : ['session','new','--window',name]
+  const args = session ? ['window','new','-s',session] : ['session','new']
+  if (!session && name) args.push('--window',name)
   if (cwd) args.push('-c',cwd)
-  args.push('--json',name)
+  args.push('--json')
+  if (name) args.push(name)
   if (omp) args.push('--','omp')
-  const result = JSON.parse(await rex(...args))
+  const result = JSON.parse(await run(server,...args))
   if (session) return result.window_id
-  return (await json('session','inspect',result.session_id)).active_window_id
+  return JSON.parse(await run(server,'session','inspect',result.session_id,'--json')).active_window_id
 })
 ipcMain.handle('rename',async(_,id,label)=>{
   const item = windows.get(id)
@@ -182,7 +244,7 @@ ipcMain.handle('shortcut',async(_,id,pane,action)=>{
     await rex('split','-s',session,'-b',pane,`--split=${action}`)
   } else if (action==='pane' || action==='window') {
     const snapshot = await json('session','inspect',session)
-    const current = snapshot.windows.find(w=>w.window_id===id)
+    const current = snapshot.windows?.find(w=>w.window_id===id)
     if (snapshot.active_window_id!==id || current?.focused_block_id!==pane)
       throw Error('Rex focus changed. Select the pane again.')
     if (action==='pane') await rex('block','close','-s',session,pane)
@@ -192,7 +254,7 @@ ipcMain.handle('shortcut',async(_,id,pane,action)=>{
     const direction = action==='o' ? {} : {direction:action.slice(5).toLowerCase()}
     await rex('api','call','-s',session,action==='o'?'session.focus_next_pane':'session.focus_direction',JSON.stringify({...direction,wrap:true}))
   } else if (/^[np0-9]$/.test(action)) {
-    const {windows:items} = await json('session','inspect',session)
+    const items = await sessionWindows(session)
     const pos = items.findIndex(w=>w.window_id===id)
     if (pos<0) throw Error('Window closed')
     const index = action==='n' ? (pos+1)%items.length : action==='p' ? (pos+items.length-1)%items.length : (Number(action)||10)-1
@@ -221,7 +283,9 @@ ipcMain.on('attach',(_,windowId,id,cols,rows)=>{
   const item = windows.get(windowId)
   if (!item?.tabs.some(t=>t.id===id)) return
   detach(id)
-  const child = pty.spawn(path.join(__dirname,'node_modules/.rex-fixed/target/debug/rexa'),[item.session,id],{env,cols,rows})
+  const host = routes.get(item.session)
+  if (host===undefined || (host && host!==remote)) return
+  const child = pty.spawn(path.join(__dirname,'node_modules/.rex-fixed/target/debug/rexa'),[item.session,id],{env:host?{...env,REXA_SERVER:host.socket}:env,cols,rows})
   streams.set(id,child)
   // Rex replays VT cells but not image bytes. Ask OMP to redraw once when
   // a restored screen contains Kitty placeholders without a transmission.
@@ -252,6 +316,7 @@ ipcMain.handle('paste',async({sender},block)=>{
   const child = streams.get(block)
   const item = [...windows.values()].find(w=>w.tabs.some(t=>t.id===block))
   if (!child || !item) return
+  if (item.host) throw Error('Remote image paste is unavailable. Paste text or use a remote file.')
   const {foreground} = await call(item.session,block,'process')
   if (foreground?.name!=='omp') throw Error('Paste images into an OMP pane.')
   // OMP handles Ctrl+V natively, including image conversion and attachment.
@@ -264,15 +329,21 @@ ipcMain.handle('openLink',(_,text)=>{
 ipcMain.on('detach',(_,id)=>detach(id))
 ipcMain.on('input',(_,id,text)=>streams.get(id)?.write(text))
 ipcMain.on('resize',(_,id,cols,rows)=>streams.get(id)?.resize(cols,rows))
-app.whenReady().then(()=>{
+const {openState} = require('./state.cjs')
+app.whenReady().then(async()=>{
   app.dock?.setIcon(icon)
-  win = new BrowserWindow({title:productName,icon,width:1280,height:760,backgroundColor:'#010102',webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true}})
+  win = new BrowserWindow({title:productName,icon,show:false,width:1280,height:760,backgroundColor:'#010102',webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true}})
+  await openState()
+  win.show()
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
   win.webContents.on('did-start-loading',()=>streams.forEach((_,id)=>detach(id)))
   win.on('closed',()=>{
     streams.forEach((_,id)=>detach(id))
-    watchers.forEach(child=>child.kill()); watchers.clear(); app.quit()
+    watchers.forEach(child=>child.kill()); watchers.clear(); remote?.close(); app.quit()
   })
-  win.loadFile('index.html')
+  await win.loadFile(path.join(__dirname,'index.html'))
+}).catch(error=>{
+  dialog.showErrorBox('Cannot open Rex Kanban',error.message)
+  app.quit()
 })
