@@ -8,7 +8,7 @@
      target: watch::Sender<String>,
      help: bool,
      prefix: Prefix,
-@@ -132,17 +133,43 @@
+@@ -132,17 +133,45 @@
              frames,
          },
          focus: target::focused_block(&attached["view"]).ok(),
@@ -31,10 +31,12 @@
 +            _ = &mut settle, if resizing => {
 +                resizing = false;
 +                if !a.help {
-+                    let content = format_vt(&a.ctl, &a.sid, &a.shown.bid).await?;
++                    let Ok((content, _, _)) = vt_tail(&a.ctl, &a.sid, &a.shown.bid, a.size).await else {
++                        continue;
++                    };
 +                    // Clear stale cells without resetting Kitty image storage.
-+                    a.out.write_all(b"\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J").await?;
-+                    a.out.write_all(viewport(&content, a.size.rows).as_bytes()).await?;
++                    a.out.write_all(b"\x1b[0m\x1b[r\x1b[H\x1b[2J").await?;
++                    a.out.write_all(content.as_bytes()).await?;
 +                    a.out.flush().await?;
 +                }
 +            }
@@ -52,7 +54,7 @@
                          a.out.write_all(&b).await?;
                          a.out.flush().await?;
                      }
-@@ -154,6 +181,7 @@
+@@ -154,6 +183,7 @@
                      if let Err(e) = a.repaint().await {
                          break Exit::Failed(e);
                      }
@@ -60,7 +62,7 @@
                      // Output that arrived while `format` ran is already in the
                      // repaint; drawing it again would duplicate it.
                      let mut ended = None;
-@@ -179,6 +207,8 @@
+@@ -179,6 +209,8 @@
              _ = winch.recv() => {
                  if let Ok(s) = tty::size() {
                      if a.resize && s != a.size {
@@ -69,7 +71,7 @@
                          a.ctl.send_nowait(
                              "block.method",
                              json!({"session_id": a.sid, "block_id": a.shown.bid, "method": "resize", "args": size_args(s)}),
-@@ -271,6 +301,9 @@
+@@ -271,6 +303,9 @@
  
      /// Show whichever block the session now has focused, if that changed.
      async fn follow_focus(&mut self) -> Result<()> {
@@ -79,7 +81,7 @@
          let view = self.view().await?;
          let focus = target::focused_block(&view).ok();
          if focus.is_some() && focus != self.focus {
-@@ -308,6 +341,9 @@
+@@ -308,6 +343,9 @@
      /// The shown block is gone. Like tmux, move to the block the session
      /// focuses instead, and end only when there's none left.
      async fn block_ended(&mut self, reason: String) -> Option<Exit> {
@@ -89,34 +91,41 @@
          let next = match self.view().await {
              Ok(view) => target::focused_block(&view).ok(),
              Err(_) => None,
-@@ -432,32 +468,49 @@
+@@ -430,36 +468,57 @@
+ 
+ /// Redraw the whole screen from the server's copy of the terminal.
  async fn repaint(ctl: &Control, sid: &str, bid: &str, out: &mut Stdout) -> Result<()> {
-     let content = format_vt(ctl, sid, bid).await?;
+-    let content = format_vt(ctl, sid, bid).await?;
++    let mut size = tty::size()?;
++    size.rows = size.rows.saturating_add(300);
++    let (content, id, end) = vt_tail(ctl, sid, bid, size).await?;
++    // Frame the initial paint across arbitrary PTY chunks. The board strips
++    // this header and delivers the complete snapshot in a single write.
++    let header = format!("\x1b]777;rex-tail;{id};{end};{}\x07", RESET_BEFORE_REPAINT.len() + content.len());
++    out.write_all(header.as_bytes()).await?;
      out.write_all(RESET_BEFORE_REPAINT).await?;
--    out.write_all(content.as_bytes()).await?;
-+    out.write_all(viewport(&content, tty::size()?.rows).as_bytes()).await?;
+     out.write_all(content.as_bytes()).await?;
      out.flush().await?;
      Ok(())
  }
  
 -/// The terminal's screen, scrollback and state as escape sequences, reading
 -/// every part of a result too large for one reply.
-+fn viewport(content: &str, rows: u16) -> &str {
-+    let start = content.rmatch_indices('\n').nth(usize::from(rows.saturating_sub(1))).map_or(0, |(i, _)| i + 1);
-+    &content[start..]
-+}
-+
-+/// Fetch a bounded VT tail. Begin on a complete row, never inside an escape.
- pub async fn format_vt(ctl: &Control, sid: &str, bid: &str) -> Result<String> {
+-pub async fn format_vt(ctl: &Control, sid: &str, bid: &str) -> Result<String> {
 -    let r = ctl.block_method(sid, bid, "format", format_args()).await?;
++/// Fetch complete physical rows, retaining the original byte boundary for paging.
++pub async fn vt_tail(ctl: &Control, sid: &str, bid: &str, size: tty::Size) -> Result<(String, u64, u64)> {
++    let rows = size.rows;
 +    let mut args = format_args();
 +    args["max_bytes"] = json!(4096);
 +    let r = ctl.block_method(sid, bid, "format", args).await?;
      let mut content = r["content"].as_str().unwrap_or_default().to_owned();
-     if let Some(id) = r["id"].as_u64() {
-+        let size = tty::size()?;
-+        let budget = (u64::from(size.rows) * u64::from(size.cols) * 4).clamp(8192, 65536);
-+        let start = r["total"].as_u64().unwrap_or(0).saturating_sub(budget);
+-    if let Some(id) = r["id"].as_u64() {
++    let mut start = 0;
++    let id = r["id"].as_u64().unwrap_or(0);
++    if id != 0 {
++        let budget = (u64::from(rows) * u64::from(size.cols) * 2).clamp(8192, 262144);
++        start = r["total"].as_u64().unwrap_or(0).saturating_sub(budget);
 +        if start > 0 {
 +            content.clear();
 +        }
@@ -138,12 +147,16 @@
                  break;
              }
          }
-+        if start > 0 && let Some(n) = content.find('\n') {
-+            content.drain(..=n);
-+        }
      }
-     Ok(content)
+-    Ok(content)
++    let skip = content.rmatch_indices('\n').nth(usize::from(rows.saturating_sub(1)))
++        .or_else(|| if start > 0 { content.match_indices('\n').next() } else { None })
++        .map_or(0, |(i, _)| i + 1);
++    content.drain(..skip);
++    Ok((content, id, start + skip as u64))
  }
+ 
+ pub fn format_args() -> Value {
 --- a/src/data.rs
 +++ b/src/data.rs
 @@ -7,7 +7,7 @@
@@ -271,3 +284,16 @@
 +        }
      }
  }
+--- a/tests/protocol.rs
++++ b/tests/protocol.rs
+@@ -249,7 +249,9 @@
+ async fn format_reads_every_part_of_a_large_result() {
+     let mock = Mock::rex().await;
+     let (ctl, _ev) = Control::connect(mock.sock()).await.unwrap();
+-    let screen = attach::format_vt(&ctl, SESSION, BLOCK).await.unwrap();
++    let size = rexattach::tty::Size { cols: 80, rows: 24, xpixel: 0, ypixel: 0 };
++    let (screen, id, end) = attach::vt_tail(&ctl, SESSION, BLOCK, size).await.unwrap();
++    assert_eq!((id, end), (7, 0));
+     assert_eq!(
+         screen,
+         format!("{}{}", support::SCREEN.0, support::SCREEN.1)

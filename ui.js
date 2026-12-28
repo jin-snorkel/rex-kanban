@@ -16,6 +16,31 @@ function save(key,value) {
 const boards = JSON.parse(saved.boards)
 let selected = Number(saved.selectedBoard || 0)
 const assignment = id => Number(saved[`board:${id}`] || 0)
+const selectionKey = ()=>`selection:${selected}`
+const visibleCards = lane=>[...lane.querySelectorAll('.card:not([hidden],.closed)')].sort((a,b)=>a.style.order-b.style.order)
+function restoreSelection() {
+  if (document.querySelector('dialog[open],.big')) return
+  const id = saved[selectionKey()]
+  const card = id && document.querySelector(`[data-window="${CSS.escape(id)}"]:not([hidden])`)
+  if (card) {
+    card.querySelector('.title').focus({preventScroll:true})
+    card.scrollIntoView({block:'nearest'})
+  }
+}
+document.addEventListener('focusin',event=>{
+  const card = event.target.closest('.card[data-window]')
+  if (card && !card.hidden) save(selectionKey(),card.dataset.window)
+})
+function rememberNeighbor(card) {
+  if (card.hidden || saved[selectionKey()]!==card.dataset.window) return
+  const lane = card.parentElement
+  const items = visibleCards(lane)
+  const i = items.indexOf(card)
+  const column = lanes.indexOf(lane)
+  const next = items[i+1] || items[i-1] || lanes.filter(l=>l!==lane)
+    .sort((a,b)=>Math.abs(lanes.indexOf(a)-column)-Math.abs(lanes.indexOf(b)-column)).flatMap(visibleCards)[0]
+  save(selectionKey(),next?.dataset.window ?? null)
+}
 const confirmationDialog = document.querySelector('#finishWindow')
 // One SQLite state row per tag, including tags with no remaining cards.
 const tags = new Map(Object.entries(saved).filter(([key])=>key.startsWith('tag:'))
@@ -191,6 +216,7 @@ function selectBoard(index) {
   applyTags()
   names.children[index].scrollIntoView({inline:'nearest',block:'nearest'})
   window.scrollTo(0,0)
+  restoreSelection()
 }
 function addTab(name,index) {
   const button = document.createElement('button')
@@ -377,8 +403,19 @@ function sortLane(lane) {
   items.forEach((item,index)=>item.style.order=index+1)
 }
 const terminals = new Map()
-// Keep a few detached viewers warm, without resizing their PTYs to hidden DOM bounds.
+// Insertion order tracks last use. Bound hidden buffers as well as pane count.
 const parked = new Map()
+// xterm stores three 32-bit words per cell; the image addon reports decimal MB.
+const cacheBytes = ({terminal,images})=>terminal.buffer.normal.length * terminal.cols * 12 + images.storageUsage * 1e6
+function trimCache() {
+  let bytes = 0
+  for (const viewer of parked.values()) bytes += cacheBytes(viewer)
+  while (parked.size>6 || bytes>64*1024*1024) {
+    const oldest = parked.values().next().value
+    bytes -= cacheBytes(oldest)
+    oldest.release()
+  }
+}
 function age(el) {
   const minutes = Math.max(0, Math.floor((Date.now()-Number(el.dataset.since))/60000))
   el.textContent = minutes<1?'Just now':minutes<60?`${minutes}m ago`:minutes<1440?`${Math.floor(minutes/60)}h ago`:`${Math.floor(minutes/1440)}d ago`
@@ -393,7 +430,7 @@ document.addEventListener('keydown',e=>{
   }
   if (!e.key.startsWith('Arrow')) return
   const current = e.target.closest('.card')
-  const columns = lanes.map(lane=>[...lane.querySelectorAll('.card:not([hidden],.closed)')].sort((a,b)=>a.style.order-b.style.order))
+  const columns = lanes.map(visibleCards)
   const across = e.key==='ArrowLeft'||e.key==='ArrowRight'
   const step = e.key==='ArrowLeft'||e.key==='ArrowUp'?-1:1
   const col = columns.findIndex(items=>items.includes(current))
@@ -627,6 +664,7 @@ function create({id,name,session}) {
       save(doneKey,null)
       cards.get(id)?.remove()
       cards.delete(id)
+      restoreSelection()
       showHistory()
       count()
       await refreshWindows()
@@ -683,9 +721,9 @@ function create({id,name,session}) {
     const working = summarize(tabs.flatMap(t=>t.states)) === 'working'
     const lane = lanes[done ? 2 : working ? 0 : 1]
     if (card.parentNode !== lane) {
-      const focused = screen.contains(document.activeElement)
+      const focused = card.contains(document.activeElement) ? document.activeElement : null
       lane.append(card)
-      if (focused) term?.focus()
+      focused?.focus({preventScroll:true})
       count()
     }
     sortLane(lane)
@@ -720,7 +758,6 @@ function create({id,name,session}) {
   }
   function removePane(block) {
     const viewer = viewers.get(block)
-    clearTimeout(viewer.expiry)
     parked.delete(block)
     board.detach(block)
     terminals.delete(block)
@@ -734,13 +771,10 @@ function create({id,name,session}) {
     for (const [block,viewer] of viewers) {
       if (dispose) { removePane(block); continue }
       if (parked.has(block)) continue
-      viewer.endHistory()
       viewer.observer.disconnect()
       viewer.el.remove()
-      const release = ()=>removePane(block)
-      viewer.expiry = setTimeout(release,60000)
-      parked.set(block,release)
-      if (parked.size>3) parked.values().next().value()
+      parked.set(block,viewer)
+      trimCache()
     }
     term = null
     size(false)
@@ -752,64 +786,79 @@ function create({id,name,session}) {
     el.dataset.block = block
     screen.append(el)
     const openLink = (_,url)=>board.openLink(url).catch(e=>{ $('.error').textContent = e.message })
-    const terminal = new Terminal({fontFamily:'Menlo, monospace',fontSize:12,theme:{background:'#0a0b0d',cursor:'#adb4ff'},linkHandler:{activate:openLink}})
+    const terminal = new Terminal({scrollback:10000,scrollOnEraseInDisplay:false,fontFamily:'Menlo, monospace',fontSize:12,theme:{background:'#0a0b0d',cursor:'#adb4ff'},linkHandler:{activate:openLink}})
     terminal.loadAddon(new WebLinksAddon(openLink))
     const fit = new FitAddon()
     terminal.loadAddon(fit)
-    const observer = new ResizeObserver(()=>fit.fit())
-    let history
-    function endHistory() {
-      history?.remove()
-      history = null
+    const latest = document.createElement('button')
+    latest.className = 'latest'
+    latest.textContent = '↓ Latest'
+    latest.hidden = true
+    latest.onclick = ()=>{terminal.scrollToBottom();terminal.focus()}
+    el.append(latest)
+    const observer = new ResizeObserver(()=>{
+      const buffer = terminal.buffer.active
+      const atBottom = buffer.viewportY===buffer.baseY
+      const anchor = !atBottom && terminal.registerMarker(buffer.viewportY-buffer.baseY-buffer.cursorY)
+      fit.fit()
+      if (atBottom) terminal.scrollToBottom()
+      else if (anchor) {
+        if (!anchor.isDisposed) terminal.scrollToLine(anchor.line)
+        anchor.dispose()
+      }
+    })
+    const images = new ImageAddon({storageLimit:32,enableSizeReports:false})
+    const viewer = {terminal,observer,el,fit,images,release:()=>removePane(block)}
+    let more = true, loading = false
+    async function loadOlder() {
+      const buffer = terminal.buffer.active
+      if (!more || loading || !el.isConnected || buffer.type!=='normal' ||
+          buffer.baseY>=terminal.options.scrollback || terminal.hasSelection()) return
+      loading = true
+      let parser
+      try {
+        const page = await board.history(id,block)
+        if (!page) {more=false;return}
+        // Decode VT offscreen. Insert only history cells, never replay old
+        // cursor/mode commands into the live terminal or forward replies.
+        parser = new Terminal({cols:page.cols,rows:2,scrollback:terminal.options.scrollback})
+        await new Promise(resolve=>parser.write(page.text,resolve))
+        if (viewers.get(block)!==viewer || terminal.buffer.active.type!=='normal') return
+        if (parser.cols!==terminal.cols) parser.resize(terminal.cols,2)
+        // xterm has no public prepend API. Its pinned circular list updates
+        // markers on insertion; scroll by the same amount to anchor the reader.
+        const source = parser._core.buffer
+        const target = terminal._core.buffer
+        const length = source.ybase+source.y
+        const count = Math.min(length,terminal.options.scrollback-target.ybase)
+        more = page.more && count===length
+        if (count<=0) return
+        const lines = Array.from({length:count},(_,i)=>source.lines.get(length-count+i))
+        target.lines.splice(0,0,...lines)
+        target.ybase += count
+        terminal._core._bufferService.scrollLines(count)
+        terminal.refresh(0,terminal.rows-1)
+      } catch {
+        if (el.isConnected) $('.error').textContent = 'Older history unavailable. Live terminal still connected.'
+      } finally {
+        parser?.dispose()
+        loading = false
+      }
     }
-    async function showHistory() {
-      const panel = document.createElement('div')
-      panel.className = 'history'
-      const back = document.createElement('button')
-      back.textContent = 'Back to live · Esc'
-      back.onclick = ()=>{endHistory();terminal.focus()}
-      const text = document.createElement('pre')
-      text.tabIndex = 0
-      panel.append(back,text)
-      el.append(panel)
-      history = panel
-      panel.onkeydown = event=>{
-        if (event.key==='Escape') {event.stopPropagation();back.click()}
-        else if (event.key.startsWith('Arrow')) event.stopPropagation()
-      }
-      text.focus()
-      let cursor, loading = false
-      async function load() {
-        if (loading) return
-        loading = true
-        try {
-          const page = await board.history(id,block,cursor)
-          if (history!==panel) return
-          const height = text.scrollHeight
-          text.prepend(page.text.replace(/(?:\u{10eeee}\p{M}*)+/gu,'[Image]'))
-          text.scrollTop = cursor ? text.scrollHeight-height : text.scrollHeight-text.clientHeight-45
-          cursor = page.cursor
-        } catch(error) {
-          if (history===panel) text.prepend(error.message+'\n')
-          cursor = null
-        } finally { loading = false }
-      }
-      text.onscroll = ()=>{if (cursor && text.scrollTop<80) load()}
-      text.onwheel = e=>{
-        if (e.deltaY>0 && text.scrollTop+text.clientHeight>=text.scrollHeight-1) {
-          e.preventDefault()
-          back.click()
-        }
-      }
-      await load()
-    }
+    let alternate = false
+    terminal.buffer.onBufferChange(buffer=>{
+      // RIS also activates a blank normal buffer before the snapshot is parsed.
+      if (alternate && buffer.type==='normal' && !buffer.baseY) loadOlder()
+      alternate = buffer.type==='alternate'
+    })
+    terminal.onScroll(y=>{
+      const buffer = terminal.buffer.active
+      latest.hidden = buffer.type!=='normal' || y>=buffer.baseY
+      if (!latest.hidden && y<=terminal.rows*2 && el.style.opacity!=='0') loadOlder()
+    })
     el.addEventListener('wheel',event=>{
-      if (history || event.deltaY>=0 || terminal.buffer.active.viewportY || terminal.buffer.active.type==='alternate' || terminal.modes.mouseTrackingMode!=='none') return
-      event.preventDefault()
-      event.stopPropagation()
-      showHistory()
-    },{capture:true,passive:false})
-    const viewer = {terminal,observer,el,fit,endHistory}
+      if (event.deltaY<0 && !terminal.buffer.active.viewportY && terminal.modes.mouseTrackingMode==='none') loadOlder()
+    },{passive:true})
     viewers.set(block,viewer)
     terminals.set(block,data=>{
       if (data===null) {
@@ -825,11 +874,12 @@ function create({id,name,session}) {
             el.style.opacity = ''
           }
         })
-      } else terminal.write(data)
+      } else if (parked.has(block)) terminal.write(data,trimCache)
+      else terminal.write(data)
     })
     el.style.opacity = '0'
     terminal.open(el)
-    terminal.loadAddon(new ImageAddon({storageLimit:32,enableSizeReports:false}))
+    terminal.loadAddon(images)
     terminal.onResize(({cols,rows})=>board.resize(block,cols,rows))
     terminal.onData(data=>board.input(block,data))
     terminal.textarea.addEventListener('blur',resetKeys)
@@ -843,6 +893,18 @@ function create({id,name,session}) {
     terminal.attachCustomKeyEventHandler(event=>{
       if (event.type!=='keydown') return true
       if (prefixKey(event,block)) return false
+      if (event.shiftKey && event.key==='PageUp' && !terminal.buffer.active.viewportY && more) {
+        event.preventDefault()
+        loadOlder().then(()=>{
+          if (el.isConnected && !terminal.buffer.active.viewportY) terminal.scrollPages(-1)
+        })
+        return false
+      }
+      if (event.shiftKey && event.key==='End') {
+        event.preventDefault()
+        terminal.scrollToBottom()
+        return false
+      }
       if (event.key==='Escape' && !prefix && !confirmation && !event.altKey && !event.shiftKey) {
         event.preventDefault()
         queueMicrotask(()=>{ close(); title.focus() })
@@ -873,7 +935,6 @@ function create({id,name,session}) {
       Object.assign(el.style,{left:`${100*x}%`,top:`${100*y}%`,width:`${100*w}%`,height:`${100*h}%`})
       if (!existing || parked.delete(tab.id)) {
         if (existing) {
-          clearTimeout(existing.expiry)
           screen.append(el)
         }
         fit.fit()
@@ -909,7 +970,7 @@ function create({id,name,session}) {
   }
   $('.add').onclick = () => open(null)
   expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
-  return {render,filter,open,expand:()=>open(undefined,true),back(){close();title.focus()},remove(){close(true);card.remove()},
+  return {render,filter,open,expand:()=>open(undefined,true),back(){close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
     update(block,info) {
       const tab = tabs.find(t=>t.id===block)
       if (tab && (!info.updated || info.updated>=tab.updated)) {
@@ -930,12 +991,15 @@ async function refreshWindows() {
   refresh.disabled = true
   try {
     const {items,warning} = await board.list()
+    const previous = saved[selectionKey()]
+    const initial = !cards.size
     for (const [id,card] of cards) if (!items.some(s=>s.id===id)) {card.remove();cards.delete(id)}
     for (const state of items) {
       for (const tab of state.tabs) if (changes.has(tab.id)) Object.assign(tab,changes.get(tab.id))
       if (!cards.has(state.id)) cards.set(state.id,create(state))
       cards.get(state.id).render(state)
     }
+    if (initial || previous!==saved[selectionKey()]) restoreSelection()
     document.querySelector('#total').textContent = items.length
     document.querySelector('.error').textContent = warning
     count()

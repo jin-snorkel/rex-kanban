@@ -7,7 +7,7 @@ const pty = require('node-pty')
 const {productName} = require('./package.json')
 app.setName(productName)
 ipcMain.on('appName',event=>{ event.returnValue = productName })
-if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData',path.join(app.getPath('appData'),'Rex Kanban'))
+if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData',path.join(app.getPath('appData'),productName))
 const icon = path.join(__dirname,'assets/icon.png')
 // Finder does not inherit the shell's PATH.
 const env = {...process.env,TERM:'xterm-256color',PATH:[
@@ -179,26 +179,42 @@ ipcMain.handle('finish',async(_,id,session)=>{
   windows.delete(id)
   for (const tab of item.tabs) detach(tab.id)
 })
-// Only request older plain-text pages when the user scrolls above xterm's live buffer.
-ipcMain.handle('history',async(_,id,block,cursor)=>{
+// The cursor belongs to the same immutable VT snapshot as the initial paint.
+ipcMain.handle('history',async(_,id,block)=>{
   const item = windows.get(id)
-  if (!item?.tabs.some(t=>t.id===block)) throw Error('Pane closed')
-  const page = 32768
-  if (!cursor) {
-    const result = await call(item.session,block,'format',{trim:true,max_bytes:page})
-    if (!result.id) return {text:result.content}
-    cursor = {id:result.id,end:result.total}
+  const child = streams.get(block)
+  if (!child || !item?.tabs.some(t=>t.id===block)) return null
+  let cursor = child.history
+  let skip = 0, data
+  if (cursor===undefined) {
+    // OMP may be in a temporary alternate buffer during the initial resize.
+    // Snapshot the normal screen on return, excluding its already-live rows.
+    skip = child.rows
+    const snapshot = await call(item.session,block,'format',{format:'vt',max_bytes:4096})
+    if (!snapshot.id) data = snapshot.content
+    cursor = {id:snapshot.id,end:snapshot.total ?? Buffer.byteLength(snapshot.content),cols:child.cols}
   }
-  const start = Math.max(0,cursor.end-page)
-  const result = await call(item.session,block,'blob_read',{id:cursor.id,offset:start,max_bytes:page*8}).catch(error=>{
-    // A new snapshot would invalidate the offsets of pages already displayed.
-    if (expiredResult(error)) throw Error('History expired. Reopen history to refresh it.')
-    throw error
-  })
-  const bytes = Buffer.from(result.data).subarray(0,cursor.end-start)
-  const first = start ? bytes.indexOf(10)+1 : 0
+  if (!cursor) return null
+  const start = Math.max(0,cursor.end-(skip ? 131072 : 32768))
+  if (data===undefined) {
+    const result = await call(item.session,block,'blob_read',{id:cursor.id,offset:start,max_bytes:819200})
+    data = result.data
+  }
+  const bytes = Buffer.from(data).subarray(0,cursor.end-start)
+  // Drop the partial first row. A blob read may start inside a UTF-8 sequence.
+  let first = start ? bytes.indexOf(10)+1 : 0
+  let last = bytes.length
+  if (skip) {
+    for (let i=0;i<skip && last>0;i++) last = bytes.lastIndexOf(10,last-1)
+    let boundary = last
+    for (let i=0;i<300 && boundary>0;i++) boundary = bytes.lastIndexOf(10,boundary-1)
+    first = Math.max(first,boundary+1)
+    last++
+  }
+  if ((start && !first) || first>=last) return null
   const end = start+first
-  return {text:bytes.toString('utf8',first),cursor:end && end<cursor.end ? {id:cursor.id,end} : null}
+  child.history = end ? {...cursor,end} : null
+  return {text:bytes.toString('utf8',first,last),cols:cursor.cols,more:!!end}
 })
 ipcMain.handle('peek',async(_,id)=>{
   const item = windows.get(id)
@@ -339,8 +355,27 @@ ipcMain.on('attach',(_,windowId,id,cols,rows)=>{
   // Rex replays VT cells but not image bytes. Ask OMP to redraw once when
   // a restored screen contains Kitty placeholders without a transmission.
   let restored = false
+  let initial = '', remaining
   child.onData(data=>{
     if (streams.get(id)!==child) return
+    if (initial!==null) {
+      if (remaining===undefined) {
+        initial += data
+        const end = initial.indexOf('\x07')
+        if (end<0 && initial.length<128) return
+        const header = /^\x1b\]777;rex-tail;(\d+);(\d+);(\d+)\x07/.exec(initial)
+        child.history = header && +header[1] && +header[2] ? {id:+header[1],end:+header[2],cols} : null
+        remaining = header ? Number(header[3]) : 0
+        data = initial.slice(header?.[0].length || 0)
+        initial = ''
+      }
+      initial += data
+      remaining -= Buffer.byteLength(data)
+      if (remaining>0) return
+      data = initial
+      if (data.startsWith('\x1bc\x1b[?1049h')) child.history = undefined
+      initial = null
+    }
     send('output',id,data)
     if (restored) return
     if (data.includes('\x1b_Ga=t,') || data.includes('\x1b_Ga=T,')) restored = true

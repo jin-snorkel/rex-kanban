@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld('board', {
   save:(key,value)=>ipc.sendSync('saveState',key,value),
   finish:(id,session)=>ipc.invoke('finish',id,session),
   peek:id=>ipc.invoke('peek',id),
-  history:(id,block,cursor)=>ipc.invoke('history',id,block,cursor),
+  history:(id,block)=>ipc.invoke('history',id,block),
   host:address=>ipc.invoke('host',address),
   list:()=>ipc.invoke('list'), change:(id,block)=>ipc.invoke('change',id,block),
   shortcut:(id,pane,action)=>ipc.invoke('shortcut',id,pane,action),
