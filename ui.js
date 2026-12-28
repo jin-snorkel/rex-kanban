@@ -444,13 +444,11 @@ function openPalette() {
   const current = document.activeElement.closest('[data-window]') || expanded
   const entries = [...document.querySelectorAll('.card[data-window]')].map(card=>{
     const id = card.dataset.window
-    const name = cards.get(id).name
-    const group = card.querySelector('.group').textContent
-    const remote = card.querySelector('.hostBadge').classList.contains('remote')
+    const {name,group,host} = cards.get(id)
     const lane = lanes.indexOf(card.parentElement)
     const boardName = boards[assignment(id)]
     const labels = tagsFor(id).map(tag=>'#'+tag.toLowerCase())
-    return {id,name,host:remote?'remote':'local',lane,labels,visited:Number(card.dataset.visited || 0),
+    return {id,name,host:host?'remote':'local',lane,labels,visited:Number(card.dataset.visited || 0),
       detail:`${boardName} · ${group}`,fields:[name,group,card.dataset.session,boardName,...labels]}
   }).sort((a,b)=>b.visited-a.visited)
 
@@ -467,7 +465,7 @@ function openPalette() {
   const commands = [{name:'New OMP card',run:()=>openNewCard('OMP')},switchBoard]
   if (next) commands.push({name:'Next agent needing input',run:()=>locate(next.id,false)})
   const destinations = boards.map((name,index)=>({name:`Switch board: ${name}`,run:()=>selectBoard(index)}))
-  let index
+  let index, matches
   function highlight(next) {
     const rows = results.children
     rows[index]?.setAttribute('aria-selected','false')
@@ -492,7 +490,7 @@ function openPalette() {
   function suggest() {
     const text = search.value.trimStart().toLowerCase()
     const words = text.replace(/^>/,'').trim().split(/\s+/).filter(Boolean)
-    const matches = []
+    matches = []
     const choices = text.startsWith('>switch board ') ? destinations
       : text.startsWith('>') ? [...commands,...destinations]
       : text ? [...entries,...commands,...destinations]
@@ -537,15 +535,15 @@ function openPalette() {
     }))
     highlight(0)
     if (!matches.length) results.textContent = 'No matches'
-    search.onkeydown = e=>{
-      if (e.isComposing) return
-      if (e.key==='ArrowDown' || e.key==='ArrowUp') {
-        e.preventDefault()
-        highlight(index+(e.key==='ArrowDown'?1:-1))
-      } else if (e.key==='Enter' && matches[index]) {
-        e.preventDefault()
-        choose(matches[index].item,e.shiftKey)
-      }
+  }
+  search.onkeydown = e=>{
+    if (e.isComposing) return
+    if (e.key==='ArrowDown' || e.key==='ArrowUp') {
+      e.preventDefault()
+      highlight(index+(e.key==='ArrowDown'?1:-1))
+    } else if (e.key==='Enter' && matches[index]) {
+      e.preventDefault()
+      choose(matches[index].item,e.shiftKey)
     }
   }
   search.value = ''
@@ -620,7 +618,9 @@ function create({id,name,session,host}) {
   const badge = $('.hostBadge')
   badge.textContent = host ? 'Remote' : 'Local'
   badge.classList.toggle('remote',!!host)
-  badge.title = host ? new URL(host).hostname : 'This Mac'
+  const hostname = host && new URL(host).hostname
+  badge.title = hostname || 'This Mac'
+  let group
   const title = $('.title'), expand = $('.expand'), screen = $('.screen')
   let term, active, tabs, opened = false
   let pendingPane
@@ -868,7 +868,10 @@ function create({id,name,session,host}) {
     if (rexName===`Window ${id.slice(-8)}`) {
       name = tabs.find(t=>t.id===active)?.ompTitle || tabs.find(t=>t.ompTitle)?.ompTitle || rexName
     }
-    if (state.group) $('.group').textContent = state.host ? `${new URL(state.host).hostname} · ${state.group}` : state.group
+    if (state.group) {
+      group = hostname ? `${hostname} · ${state.group}` : state.group
+      $('.group').textContent = group
+    }
     const done = saved[doneKey]
     finish.textContent = done ? 'Reopen' : 'Mark done'
     if (done) finish.removeAttribute('aria-keyshortcuts')
@@ -1157,7 +1160,8 @@ function create({id,name,session,host}) {
   }
   $('.add').onclick = () => open(null)
   expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
-  return {get name(){return name},render,filter,open,expand:expandNew,back(){pendingPane = undefined;close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
+  return {host,get name(){return name},get group(){return group},
+    render,filter,open,expand:expandNew,back(){pendingPane = undefined;close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
     update(block,info) {
       const tab = tabs.find(t=>t.id===block)
       if (tab && (!info.updated || info.updated>=tab.updated)) {
