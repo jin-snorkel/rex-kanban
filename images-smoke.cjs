@@ -4,7 +4,11 @@ const fs = require('node:fs')
 const assert = require('node:assert/strict')
 const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
 ;(async()=>{
-  const session = JSON.parse(exec('rex',['session','new','--json','--shell','none','Image check','--',exec('which',['omp'],{encoding:'utf8'}).trim(),'--no-session'])).session_id
+  const host = process.env.REX_IMAGE_TEST_HOST
+  const flags = host ? ['-S',host] : []
+  const omp = host ? 'omp' : exec('which',['omp'],{encoding:'utf8'}).trim()
+  const shell = host ? [] : ['--shell','none']
+  const session = JSON.parse(exec('rex',[...flags,'session','new','--json',...shell,'Image check','--',omp,'--no-session'])).session_id
   let app
   try {
     app = await _electron.launch({args:[`--user-data-dir=${profile}`,'main.cjs']})
@@ -12,14 +16,19 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
     p.setDefaultTimeout(9000)
     p.on('pageerror',e=>console.error(e.message))
     p.on('console',m=>{if(m.type()==='error')console.log(m.text().slice(0,300))})
+    if (host) {
+      await p.locator('#total:not(:empty)').waitFor()
+      await p.click('#remote')
+      await p.fill('#tailnet input',host)
+      await p.click('#tailnet [type=submit]')
+    }
     const card = p.locator(`[data-session="${session}"]`)
     await card.locator('.expand').click()
-    await card.locator('.xterm-rows').filter({hasText:/π >/}).waitFor()
     // Compare visible rows, not xterm scrollback or a hidden cached prompt.
     const checkPrompt = async()=>{
       await p.waitForFunction(id=>{
         const rows = document.querySelectorAll(`[data-session="${id}"] .xterm-rows > div`)
-        return [...rows].filter(row=>row.textContent.includes('π >')).length===1
+        return [...rows].filter(row=>row.textContent.trimStart().startsWith('╰─')).length===1
       },session)
     }
     await checkPrompt()
@@ -65,6 +74,7 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
     await check('reopened-image')
     await p.reload()
     await card.locator('.expand').click()
+    await card.locator('.xterm-rows').filter({hasText:/📷\s*#1/}).waitFor({timeout:20000})
     await check('cold-image')
     await app.evaluate(({clipboard})=>{clipboard.writeText('clipboard-text-check')})
     await p.keyboard.press('Meta+v')
@@ -79,6 +89,6 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
       })
       await app.close()
     }
-    exec('rex',['session','kill',session]);fs.rmSync(profile,{recursive:true,force:true})
+    exec('rex',[...flags,'session','kill',session]);fs.rmSync(profile,{recursive:true,force:true})
   }
 })()

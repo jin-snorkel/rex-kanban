@@ -3,6 +3,8 @@ const {spawn,execFile} = require('node:child_process')
 const {createInterface} = require('node:readline')
 const exec = require('node:util').promisify(execFile)
 const path = require('node:path')
+const {existsSync,promises:fs} = require('node:fs')
+const {randomUUID} = require('node:crypto')
 const pty = require('node-pty')
 const {productName} = require('./package.json')
 app.setName(productName)
@@ -104,15 +106,18 @@ ipcMain.handle('reply',async(_,id,block,pid,text)=>{
   if (header<0 || lines[header+1]?.trim()!=='╰─' || /^\s{3}\S/.test(lines[header+2] || ''))
     throw Error('No empty OMP prompt detected. Check the pane before sending.')
   await checkAgent(session,block,pid)
+  await pasteText(session,block,text)
+  await checkAgent(session,block,pid)
+  await rex('send-key','-s',session,'-b',block,'enter')
+})
+async function pasteText(session,block,text) {
   const payload = JSON.stringify({block_id:block,event:{type:'paste',payload:{text}}})
   await new Promise((resolve,reject)=>{
     const child = execFile('rex',[...flags(route(session)),'api','call','-s',session,'block.event','-'],{env},err=>err?reject(Error('Paste failed. Check the pane.')):resolve())
     child.stdin.on('error',reject)
     child.stdin.end(payload)
   })
-  await checkAgent(session,block,pid)
-  await rex('send-key','-s',session,'-b',block,'enter')
-})
+}
 function watch(session) {
   if (watchers.has(session)) return watchers.get(session).schedule
   const child = spawn('rex',[...flags(route(session)),'events','-s',session,'--json'],{env,stdio:['ignore','pipe','ignore']})
@@ -434,11 +439,33 @@ ipcMain.handle('paste',async({sender},block)=>{
   const child = streams.get(block)
   const item = [...windows.values()].find(w=>w.tabs.some(t=>t.id===block))
   if (!child || !item) return
-  if (item.host) throw Error('Remote image paste is unavailable. Paste text or use a remote file.')
-  const {foreground} = await call(item.session,block,'process')
+  const {session} = item
+  const host = route(session)
+  const image = host && clipboard.readImage()
+  const {foreground} = await call(session,block,'process')
   if (foreground?.name!=='omp') throw Error('Paste images into an OMP pane.')
+  if (streams.get(block)!==child) return
+  if (host) {
+    if (image.isEmpty()) throw Error('Cannot read the clipboard image.')
+    // The bundled CLI can support cp before the running Rex server updates.
+    const bundled = '/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex'
+    const cli = existsSync(bundled) ? bundled : 'rex'
+    const file = `/tmp/rex-kanban-${randomUUID()}.png`
+    await fs.writeFile(file,image.toPNG(),{flag:'wx',mode:0o600})
+    try {
+      await exec(cli,[...flags(host),'cp',file,`:${file}`],{env,timeout:60000})
+    } catch {
+      throw Error('Image upload failed. Check the Tailscale connection and Rex file transfer support.')
+    } finally {
+      await fs.unlink(file)
+    }
+    // OMP reads the remote file asynchronously. Paste its path without Enter.
+    await checkAgent(session,block,foreground.pid)
+    if (streams.get(block)===child && route(session)===host) await pasteText(session,block,file)
+    return
+  }
   // OMP handles Ctrl+V natively, including image conversion and attachment.
-  if (streams.get(block)===child) child.write('\x16')
+  child.write('\x16')
 })
 ipcMain.handle('openLink',(_,text)=>{
   const url = URL.parse(text)
