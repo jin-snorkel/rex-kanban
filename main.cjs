@@ -43,13 +43,22 @@ function detach(id) {
 }
 const call = async (session,block,method,args={}) =>
   JSON.parse(await rex('block','call','-s',session,'-b',block,method,JSON.stringify(args)))
-async function screenLines(session,block) {
+function expiredResult(error) {
+  return /\bnot found: result \d+ \(status=404 code=not_found\)/.test(error.stderr)
+}
+async function screenLines(session,block,retry=true) {
   const result = await call(session,block,'format',{trim:true,unwrap:true,max_bytes:16384})
   let text = result.content
   if (result.id) {
     // Rex returns scrollback first. Read only its tail, not the entire blob.
     const offset = Math.max(0,result.total-8192)
-    text = (await call(session,block,'blob_read',{id:result.id,offset,max_bytes:65536})).data
+    try {
+      text = (await call(session,block,'blob_read',{id:result.id,offset,max_bytes:65536})).data
+    } catch(error) {
+      if (!expiredResult(error)) throw error
+      if (retry) return screenLines(session,block,false)
+      throw Error('Terminal snapshot expired. Try again.')
+    }
   }
   return text.split('\n').map(line=>line.trimEnd())
 }
@@ -64,11 +73,19 @@ async function status(session,block) {
   const agent = records.find(r=>r.effective_app==='omp' && r.owner?.name==='omp')
   const updated = Math.max(0,...records.map(r=>Date.parse(r.updated_at)))
   const response = Math.max(0,...records.filter(r=>['blocked','error','done'].includes(r.state)).map(r=>Date.parse(r.updated_at)))
-  const [lines,title] = await Promise.all([screenLines(session,block),
+  // A preview is optional. Rejecting the entire window here detaches its live PTY.
+  const [lines,title] = await Promise.all([screenLines(session,block).then(preview).catch(()=>{
+    for (const item of windows.values()) {
+      if (item.session!==session) continue
+      const tab = item.tabs.find(t=>t.id===block)
+      if (tab) return tab.lines
+    }
+    return []
+  }),
     agent && !agent.title ? call(session,block,'title').catch(()=>null) : null])
   const ompTitle = agent?.title?.trim() || (title?.owner?.name==='omp' && title.owner.pid===agent.owner.pid ? title.title.trim() : '')
   const finished = Math.max(0,...records.filter(r=>r.state==='done').map(r=>Date.parse(r.updated_at)))
-  return {states:records.map(r=>r.state),updated,response,finished,pid:agent?.owner.pid,ompTitle,lines:preview(lines)}
+  return {states:records.map(r=>r.state),updated,response,finished,pid:agent?.owner.pid,ompTitle,lines}
 }
 async function checkAgent(session,block,pid) {
   const [{foreground},{records},{modes}] = await Promise.all(['process','program_status','modes'].map(m=>call(session,block,m)))
@@ -173,7 +190,11 @@ ipcMain.handle('history',async(_,id,block,cursor)=>{
     cursor = {id:result.id,end:result.total}
   }
   const start = Math.max(0,cursor.end-page)
-  const result = await call(item.session,block,'blob_read',{id:cursor.id,offset:start,max_bytes:page*8})
+  const result = await call(item.session,block,'blob_read',{id:cursor.id,offset:start,max_bytes:page*8}).catch(error=>{
+    // A new snapshot would invalidate the offsets of pages already displayed.
+    if (expiredResult(error)) throw Error('History expired. Reopen history to refresh it.')
+    throw error
+  })
   const bytes = Buffer.from(result.data).subarray(0,cursor.end-start)
   const first = start ? bytes.indexOf(10)+1 : 0
   const end = start+first

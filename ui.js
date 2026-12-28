@@ -252,7 +252,9 @@ function showPeek(card) {
         text.scrollTop = text.scrollHeight
       }
       peekTimer = setTimeout(update,1000)
-    } catch(error) { if (peekWindow===id) text.textContent = error.message }
+    } catch {
+      if (peekWindow===id && text.textContent==='Loading…') text.textContent = 'Preview unavailable. Open the pane to view it.'
+    }
   }
   update()
 }
@@ -788,7 +790,7 @@ function create({id,name,session}) {
           text.scrollTop = cursor ? text.scrollHeight-height : text.scrollHeight-text.clientHeight-45
           cursor = page.cursor
         } catch(error) {
-          if (history===panel) text.prepend(error.message+'\\n')
+          if (history===panel) text.prepend(error.message+'\n')
           cursor = null
         } finally { loading = false }
       }
