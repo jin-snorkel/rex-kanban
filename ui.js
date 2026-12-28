@@ -29,7 +29,10 @@ function restoreSelection() {
 }
 document.addEventListener('focusin',event=>{
   const card = event.target.closest('.card[data-window]')
-  if (card && !card.hidden) save(selectionKey(),card.dataset.window)
+  if (card && !card.hidden) {
+    card.dataset.visited = performance.now()
+    save(selectionKey(),card.dataset.window)
+  }
 })
 function rememberNeighbor(card) {
   if (card.hidden || saved[selectionKey()]!==card.dataset.window) return
@@ -324,15 +327,18 @@ async function connect(address) {
 hostForm.onsubmit = e=>{e.preventDefault();connect(hostForm.elements.address.value.trim())}
 document.querySelector('#disconnect').onclick = ()=>connect('')
 const newCard = document.querySelector('#newCard')
+const connecting = document.querySelector('#connecting')
+connecting.querySelector('button').onclick = ()=>connecting.requestClose()
 const fields = newCard.querySelector('form').elements
 const createButton = document.querySelector('#create')
-createButton.onclick = async()=>{
+createButton.onclick = ()=>openNewCard()
+async function openNewCard(program) {
   const previous = document.activeElement.closest('.card')?.dataset.session || saved.lastSession
   const sessions = await board.sessions()
   fields.host.parentElement.hidden = !host
   fields.host.replaceChildren(new Option('Local',''))
   if (host) fields.host.add(new Option(new URL(host).hostname,host))
-  fields.host.value = sessions.find(s=>s.session_id===previous)?.host || ''
+  fields.host.value = host
   fields.host.onchange = ()=>{
     const items = sessions.filter(s=>s.host===fields.host.value)
     fields.session.replaceChildren(...items.map(s=>new Option(s.label || s.session_id.slice(-8),s.session_id)),new Option('New session',''))
@@ -343,6 +349,7 @@ createButton.onclick = async()=>{
   }
   fields.host.onchange()
   fields.label.value = ''
+  if (program) fields.program.value = program
   newCard.querySelector('.error').textContent = ''
   newCard.showModal()
 }
@@ -356,18 +363,41 @@ newCard.querySelector('form').onsubmit = async e=>{
   const submit = newCard.querySelector('[type=submit]')
   if (submit.disabled) return
   submit.disabled = true
+  const destination = selected
+  const session = fields.session.value
+  const group = session ? fields.session.selectedOptions[0].label : ''
+  const label = fields.label.value
+  connecting.querySelector('b').textContent = label.trim() || fields.program.value
+  connecting.querySelector('span').textContent = `Connecting to ${fields.host.selectedOptions[0].label}…`
+  newCard.close()
+  document.querySelector('.big .expand')?.click()
+  connecting.oncancel = null
+  connecting.showModal()
   try {
-    const session = fields.session.value
-    const id = await board.createWindow({session,host:fields.host.value,label:fields.label.value,directory:fields.directory.value,omp:fields.program.value==='OMP'})
+    const {id,state} = await board.createWindow({session,group,host:fields.host.value,label,directory:fields.directory.value,omp:fields.program.value==='OMP'})
     save('lastSession',session)
-    save(`board:${id}`,selected)
-    if (tagFilter) { tagFilter = ''; applyTags() }
-    newCard.close()
-    document.querySelector('.big .expand')?.click()
-    await refreshWindows()
-    await cards.get(id)?.expand()
-  } catch(error) { newCard.querySelector('.error').textContent = error.message }
-  finally { submit.disabled = false }
+    save(`board:${id}`,destination)
+    if (connecting.open && tagFilter) { tagFilter = ''; applyTags() }
+    if (state) {
+      const existing = cards.get(id)
+      existing?.filter()
+      renderCard(state)
+      if (existing) count()
+      document.querySelector('#total').textContent = cards.size
+    } else await refreshWindows()
+    const card = cards.get(id)
+    if (connecting.open && card) {
+      connecting.oncancel = ()=>card.back()
+      await card.expand(state)
+    } else connecting.close()
+  } catch(error) {
+    if (!connecting.open) document.querySelector('.error').textContent = error.message
+    else {
+      connecting.close()
+      newCard.querySelector('.error').textContent = error.message
+      newCard.showModal()
+    }
+  } finally { submit.disabled = false }
 }
 document.addEventListener('keydown',e=>{
   if (e.isComposing || e.ctrlKey || e.altKey || e.shiftKey || document.querySelector('dialog[open]')) return
@@ -380,17 +410,149 @@ document.addEventListener('keydown',e=>{
     return
   }
   const key = e.key.toLowerCase()
-  if (!['n','f','t'].includes(key)) return
+  if (!['n','f','t','k'].includes(key)) return
   e.preventDefault()
   e.stopPropagation()
   if (e.repeat) return
-  if (key==='n') createButton.click()
+  if (key==='k') openPalette()
+  else if (key==='n') createButton.click()
   else if (key==='f') filterTags.click()
   else {
     const card = e.target.closest('.card[data-window]') || document.querySelector('.big')
     if (card) openTags(card.dataset.window)
   }
 },true)
+const palette = document.querySelector('#palette')
+const search = palette.querySelector('input')
+const results = document.querySelector('#results')
+document.querySelector('#search').onclick = openPalette
+
+function matchScore(text,word) {
+  if (text===word) return 3
+  if (text.includes(word)) return 2
+  let pos = 0
+  for (const letter of word) {
+    pos = text.indexOf(letter,pos)
+    if (pos<0) return 0
+    pos += letter.length
+  }
+  return 1
+}
+
+function openPalette() {
+  const expanded = document.querySelector('.big')
+  const current = document.activeElement.closest('[data-window]') || expanded
+  const entries = [...document.querySelectorAll('.card[data-window]')].map(card=>{
+    const id = card.dataset.window
+    const name = cards.get(id).name
+    const group = card.querySelector('.group').textContent
+    const remote = card.querySelector('.hostBadge').classList.contains('remote')
+    const lane = lanes.indexOf(card.parentElement)
+    const boardName = boards[assignment(id)]
+    const labels = tagsFor(id).map(tag=>'#'+tag.toLowerCase())
+    return {id,name,host:remote?'remote':'local',lane,labels,visited:Number(card.dataset.visited || 0),
+      detail:`${boardName} · ${group}`,fields:[name,group,card.dataset.session,boardName,...labels]}
+  }).sort((a,b)=>b.visited-a.visited)
+
+  function locate(id,only) {
+    const card = cards.get(id)
+    if (!card) { document.querySelector('.error').textContent = 'This card has closed.'; return }
+    if (!matchesTags(id)) tagFilter = ''
+    selectBoard(assignment(id))
+    card.back()
+    if (!only) card.open(undefined,true)
+  }
+  const next = entries.find(e=>e.lane===1 && e.id!==current?.dataset.window) || entries.find(e=>e.lane===1)
+  const switchBoard = {name:'Switch board'}
+  const commands = [{name:'New OMP card',run:()=>openNewCard('OMP')},switchBoard]
+  if (next) commands.push({name:'Next agent needing input',run:()=>locate(next.id,false)})
+  const destinations = boards.map((name,index)=>({name:`Switch board: ${name}`,run:()=>selectBoard(index)}))
+  let index
+  function highlight(next) {
+    const rows = results.children
+    rows[index]?.setAttribute('aria-selected','false')
+    if (!rows.length) {search.removeAttribute('aria-activedescendant');return}
+    index = (next+rows.length)%rows.length
+    rows[index].setAttribute('aria-selected','true')
+    search.setAttribute('aria-activedescendant',rows[index].id)
+    rows[index].scrollIntoView({block:'nearest'})
+  }
+  function choose(item,only) {
+    if (item===switchBoard) {
+      search.value = '>switch board '
+      suggest()
+      search.focus()
+      return
+    }
+    palette.close()
+    if (expanded && expanded.dataset.window!==item.id) cards.get(expanded.dataset.window)?.back()
+    if (item.id) locate(item.id,only)
+    else item.run()
+  }
+  function suggest() {
+    const text = search.value.trimStart().toLowerCase()
+    const words = text.replace(/^>/,'').trim().split(/\s+/).filter(Boolean)
+    const matches = []
+    const choices = text.startsWith('>switch board ') ? destinations
+      : text.startsWith('>') ? [...commands,...destinations]
+      : text ? [...entries,...commands,...destinations]
+      : [...entries.slice(0,5),...commands,...entries.slice(5),...destinations]
+    for (const item of choices) {
+      const fields = (item.fields || [item.name]).map(s=>s.toLowerCase())
+      let score = 0
+      for (const word of words) {
+        const value = word==='!' ? Number(item.lane===1)
+          : word.startsWith('@') ? Number(item.host===word.slice(1))
+          : word.startsWith('#') ? Number(item.labels?.some(tag=>tag.startsWith(word)))
+          : Math.max(...fields.map(field=>matchScore(field,word)))
+        if (!value) {score=-1;break}
+        score += value
+      }
+      if (score>=0) matches.push({item,score})
+    }
+    matches.sort((a,b)=>b.score-a.score)
+    results.replaceChildren(...matches.map(({item},i)=>{
+      const row = document.createElement('button')
+      row.tabIndex = -1
+      row.id = `result-${i}`
+      row.setAttribute('role','option')
+      const info = document.createElement('div')
+      const name = document.createElement('b')
+      name.textContent = item.name
+      info.append(name)
+      row.append(info)
+      if (item.id) {
+        const detail = document.createElement('span')
+        detail.textContent = item.detail
+        info.append(detail)
+        const badge = document.createElement('small')
+        badge.className = 'hostBadge'
+        badge.classList.toggle('remote',item.host==='remote')
+        badge.textContent = item.host==='remote'?'Remote':'Local'
+        row.append(badge,['Working','Needs me','Done'][item.lane])
+      }
+      row.onmousedown = e=>e.preventDefault()
+      row.onclick = e=>choose(item,e.shiftKey)
+      return row
+    }))
+    highlight(0)
+    if (!matches.length) results.textContent = 'No matches'
+    search.onkeydown = e=>{
+      if (e.isComposing) return
+      if (e.key==='ArrowDown' || e.key==='ArrowUp') {
+        e.preventDefault()
+        highlight(index+(e.key==='ArrowDown'?1:-1))
+      } else if (e.key==='Enter' && matches[index]) {
+        e.preventDefault()
+        choose(matches[index].item,e.shiftKey)
+      }
+    }
+  }
+  search.value = ''
+  search.oninput = suggest
+  palette.showModal()
+  suggest()
+}
 const priority = ['blocked','error','working','done']
 const summarize = states => priority.find(s=>states.includes(s)) || 'idle'
 function rank(tab) {
@@ -449,14 +611,19 @@ document.addEventListener('keydown',e=>{
     next.scrollIntoView({block:'nearest'})
   }
 })
-function create({id,name,session}) {
+function create({id,name,session,host}) {
   let rexName = name
   const card = document.querySelector('template').content.firstElementChild.cloneNode(true)
   card.dataset.window = id
   card.dataset.session = session
   const $ = selector => card.querySelector(selector)
+  const badge = $('.hostBadge')
+  badge.textContent = host ? 'Remote' : 'Local'
+  badge.classList.toggle('remote',!!host)
+  badge.title = host ? new URL(host).hostname : 'This Mac'
   const title = $('.title'), expand = $('.expand'), screen = $('.screen')
   let term, active, tabs, opened = false
+  let pendingPane
   const viewers = new Map()
   const editor = $('.rename')
   const clock = $('time')
@@ -757,6 +924,10 @@ function create({id,name,session}) {
     expand.title = big?'Restore':'Expand'
   }
   function removePane(block) {
+    if (pendingPane===block) {
+      pendingPane = undefined
+      connecting.close()
+    }
     const viewer = viewers.get(block)
     parked.delete(block)
     board.detach(block)
@@ -872,6 +1043,11 @@ function create({id,name,session}) {
           if (el.style.opacity==='0') {
             terminal.scrollToBottom()
             el.style.opacity = ''
+            if (pendingPane===block) {
+              pendingPane = undefined
+              connecting.close()
+              terminal.focus()
+            }
           }
         })
       } else if (parked.has(block)) terminal.write(data,trimCache)
@@ -905,9 +1081,11 @@ function create({id,name,session}) {
         terminal.scrollToBottom()
         return false
       }
-      if (event.key==='Escape' && !prefix && !confirmation && !event.altKey && !event.shiftKey) {
+      if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing &&
+          (event.altKey ? event.code==='Backquote' : event.key==='`')) {
         event.preventDefault()
-        queueMicrotask(()=>{ close(); title.focus() })
+        if (event.altKey) board.input(block,'`')
+        else queueMicrotask(()=>{ close(); title.focus() })
         return false
       }
       if (event.altKey || !(event.metaKey || (event.ctrlKey && event.shiftKey))) return true
@@ -953,16 +1131,25 @@ function create({id,name,session}) {
     term = viewers.get(active)?.terminal
     if (!term) { opened = false; size(false) }
   }
-  async function open(block,big=false) {
+  async function open(block,big=false,initialState) {
     try {
-      const state = await board.change(id,block)
+      const state = initialState ?? await board.change(id,block)
       if (!card.isConnected || card.hidden) return
       if (!state.tabs.some(t=>t.id===state.active)) throw Error('Select a terminal pane.')
       if (big) size(true)
       opened = true
       render(state)
-      term.focus()
+      if (!initialState) term.focus()
     } catch(e) { $('.error').textContent = e.message }
+  }
+  async function expandNew(state) {
+    await open(undefined,true,state)
+    if (!connecting.open) return
+    if (term && viewers.get(active).el.style.opacity==='0') pendingPane = active
+    else {
+      connecting.close()
+      term?.focus()
+    }
   }
   title.onclick = e=>{
     clearTimeout(clickTimer)
@@ -970,7 +1157,7 @@ function create({id,name,session}) {
   }
   $('.add').onclick = () => open(null)
   expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
-  return {render,filter,open,expand:()=>open(undefined,true),back(){close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
+  return {get name(){return name},render,filter,open,expand:expandNew,back(){pendingPane = undefined;close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
     update(block,info) {
       const tab = tabs.find(t=>t.id===block)
       if (tab && (!info.updated || info.updated>=tab.updated)) {
@@ -987,24 +1174,32 @@ board.status((block,states)=>{
 })
 board.refresh(()=>refresh.click())
 const refresh = document.querySelector('#refresh')
+function renderCard(state) {
+  for (const tab of state.tabs) if (changes.has(tab.id)) Object.assign(tab,changes.get(tab.id))
+  if (!cards.has(state.id)) cards.set(state.id,create(state))
+  cards.get(state.id).render(state)
+}
+let refreshId = 0
 async function refreshWindows() {
+  const request = ++refreshId
   refresh.disabled = true
   try {
-    const {items,warning} = await board.list()
+    let result = await board.list()
+    while (!result && request===refreshId) result = await board.list()
+    if (request!==refreshId) return
+    const {items,warning} = result
     const previous = saved[selectionKey()]
     const initial = !cards.size
     for (const [id,card] of cards) if (!items.some(s=>s.id===id)) {card.remove();cards.delete(id)}
-    for (const state of items) {
-      for (const tab of state.tabs) if (changes.has(tab.id)) Object.assign(tab,changes.get(tab.id))
-      if (!cards.has(state.id)) cards.set(state.id,create(state))
-      cards.get(state.id).render(state)
-    }
+    for (const state of items) renderCard(state)
     if (initial || previous!==saved[selectionKey()]) restoreSelection()
     document.querySelector('#total').textContent = items.length
     document.querySelector('.error').textContent = warning
     count()
   } catch(e) { document.querySelector('.error').textContent = e.message }
-  finally { changes.clear(); refresh.disabled = false }
+  finally {
+    if (request===refreshId) { changes.clear(); refresh.disabled = false }
+  }
 }
 refresh.onclick = refreshWindows
 if (host) board.host(host).then(refreshWindows).catch(async error=>{

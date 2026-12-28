@@ -25,7 +25,7 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
     await checkPrompt()
     for (const target of ['.title','.expand']) {
       await card.locator('.pane textarea').focus()
-      await p.keyboard.press('Escape')
+      await p.keyboard.press('Backquote')
       await card.locator('.pane').waitFor({state:'detached'})
       await card.locator(target).click()
       await checkPrompt()
@@ -59,7 +59,7 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
       } finally {await card.screenshot({path:`/tmp/rex-${name}.png`})}
     }
     await check('live-image')
-    await p.keyboard.press('Escape')
+    await p.keyboard.press('Backquote')
     await card.locator('.pane').waitFor({state:'detached'})
     await card.locator('.expand').click()
     await check('reopened-image')

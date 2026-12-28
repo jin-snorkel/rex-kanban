@@ -8,7 +8,31 @@
      target: watch::Sender<String>,
      help: bool,
      prefix: Prefix,
-@@ -132,17 +133,45 @@
+@@ -90,8 +91,11 @@
+         named => named,
+     };
+-    let (session_id, label) =
+-        target::resolve_session(&ctl, session.as_deref().unwrap_or("")).await?;
++    // Kanban passes Rex IDs, not labels. session.attach validates the session.
++    let (session_id, label) = match session {
++        Some(s) if s.starts_with("session:") && block.is_some() => (s.clone(), s),
++        query => target::resolve_session(&ctl, query.as_deref().unwrap_or("")).await?,
++    };
+     let label = if server.is_remote() {
+         format!("{label} on {}", link.name)
+     } else {
+         label
+@@ -100,6 +104,9 @@
+         .call("session.attach", json!({"session_id": session_id}))
+         .await?;
+     let block_id = match &block {
++        Some(b) if target::blocks(&attached["view"]).iter().any(|item| &item.block_id == b) => {
++            b.clone()
++        }
+         Some(b) => target::resolve_block(&ctl, &session_id, b, &attached["view"]).await?,
+         None => target::focused_block(&attached["view"])?,
+     };
+@@ -132,17 +139,45 @@
              frames,
          },
          focus: target::focused_block(&attached["view"]).ok(),
@@ -54,7 +78,7 @@
                          a.out.write_all(&b).await?;
                          a.out.flush().await?;
                      }
-@@ -154,6 +183,7 @@
+@@ -154,6 +189,7 @@
                      if let Err(e) = a.repaint().await {
                          break Exit::Failed(e);
                      }
@@ -62,7 +86,7 @@
                      // Output that arrived while `format` ran is already in the
                      // repaint; drawing it again would duplicate it.
                      let mut ended = None;
-@@ -179,6 +209,8 @@
+@@ -179,6 +215,8 @@
              _ = winch.recv() => {
                  if let Ok(s) = tty::size() {
                      if a.resize && s != a.size {
@@ -71,7 +95,7 @@
                          a.ctl.send_nowait(
                              "block.method",
                              json!({"session_id": a.sid, "block_id": a.shown.bid, "method": "resize", "args": size_args(s)}),
-@@ -271,6 +303,9 @@
+@@ -271,6 +309,9 @@
  
      /// Show whichever block the session now has focused, if that changed.
      async fn follow_focus(&mut self) -> Result<()> {
@@ -81,7 +105,7 @@
          let view = self.view().await?;
          let focus = target::focused_block(&view).ok();
          if focus.is_some() && focus != self.focus {
-@@ -308,6 +343,9 @@
+@@ -308,6 +349,9 @@
      /// The shown block is gone. Like tmux, move to the block the session
      /// focuses instead, and end only when there's none left.
      async fn block_ended(&mut self, reason: String) -> Option<Exit> {
@@ -91,7 +115,7 @@
          let next = match self.view().await {
              Ok(view) => target::focused_block(&view).ok(),
              Err(_) => None,
-@@ -430,36 +468,57 @@
+@@ -430,36 +474,57 @@
  
  /// Redraw the whole screen from the server's copy of the terminal.
  async fn repaint(ctl: &Control, sid: &str, bid: &str, out: &mut Stdout) -> Result<()> {

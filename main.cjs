@@ -114,28 +114,34 @@ ipcMain.handle('reply',async(_,id,block,pid,text)=>{
   await rex('send-key','-s',session,'-b',block,'enter')
 })
 function watch(session) {
-  if (watchers.has(session)) return
+  if (watchers.has(session)) return watchers.get(session).schedule
   const child = spawn('rex',[...flags(route(session)),'events','-s',session,'--json'],{env,stdio:['ignore','pipe','ignore']})
   watchers.set(session,child)
   const pending = new Map()
+  child.schedule = block=>{
+    clearTimeout(pending.get(block))
+    const timer = setTimeout(async()=>{
+      try {
+        const info = await status(session,block)
+        if (pending.get(block)!==timer || watchers.get(session)!==child) return
+        for (const item of windows.values()) {
+          if (item.session!==session) continue
+          const tab = item.tabs.find(t=>t.id===block)
+          if (tab) {
+            Object.assign(tab,info)
+            send('status',block,info)
+            break
+          }
+        }
+      } catch { send('refresh') }
+      finally { if (pending.get(block)===timer) pending.delete(block) }
+    },80)
+    pending.set(block,timer)
+  }
   createInterface({input:child.stdout}).on('line',line=>{
     const event = JSON.parse(line).payload?.event
     if (event?.type!=='block_event' || !['program_status_changed','title_changed'].includes(event.payload.name)) return
-    const block = event.payload.block_id
-    clearTimeout(pending.get(block))
-    pending.set(block,setTimeout(async()=>{
-      pending.delete(block)
-      try {
-        const info = await status(session,block)
-        if (!pending.has(block)) {
-          for (const item of windows.values()) {
-            const tab = item.tabs.find(t=>t.id===block)
-            if (tab) Object.assign(tab,info)
-          }
-          send('status',block,info)
-        }
-      } catch { send('refresh') }
-    },80))
+    child.schedule(event.payload.block_id)
   })
   child.on('exit',()=>{
     pending.forEach(clearTimeout)
@@ -143,6 +149,7 @@ function watch(session) {
     watchers.delete(session)
     setTimeout(()=>send('refresh'),1500)
   })
+  return child.schedule
 }
 function leaves(node) {
   return node.split ? [...leaves(node.split.before),...leaves(node.split.after)] : [node]
@@ -151,25 +158,30 @@ async function sessionWindows(session) {
   // Rex omits windows after the last window closes, but the session is reusable.
   return (await json('session','inspect',session)).windows ?? []
 }
+function windowItem(session,label,w) {
+  const tabs = []
+  w.layers.forEach((layer,index)=>{
+    const blocks = new Map(layer.blocks.map(b=>[b.block_id,b]))
+    for (const {block_id,rect} of leaves(layer.layout)) {
+      const b = blocks.get(block_id)
+      if (b?.creator_name!=='com.superlogical.terminal') continue
+      tabs.push({id:block_id,rect,layer:index,name:b.label && b.label!=='shell'?b.label:`Pane ${tabs.length+1}`})
+    }
+  })
+  const host = route(session)?.address || ''
+  return {id:w.window_id,session,host,group:label || session.slice(-8),name:w.label,active:w.focused_block_id,tabs}
+}
 async function view({session_id:session,label},only,knownTabs) {
   const items = await sessionWindows(session)
   watch(session)
   return Promise.all(items.filter(w=>!only || w.window_id===only).map(async w=>{
-    const panes = w.layers.flatMap((layer,index)=>{
-      const blocks = new Map(layer.blocks.map(b=>[b.block_id,b]))
-      return leaves(layer.layout).flatMap(({block_id,rect})=>{
-        const b = blocks.get(block_id)
-        return b?.creator_name==='com.superlogical.terminal' ? [{...b,rect,layer:index}] : []
-      })
-    })
+    const item = windowItem(session,label,w)
     // Opening needs current geometry, not another history query for each known pane.
-    const tabs = await Promise.all(panes.map(async (b,j)=>{
-      const info = knownTabs?.find(t=>t.id===b.block_id) ?? await status(session,b.block_id)
-      return {...info,id:b.block_id,rect:b.rect,layer:b.layer,
-        name:b.label && b.label!=='shell'?b.label:`Pane ${j+1}`}
+    item.tabs = await Promise.all(item.tabs.map(async tab=>{
+      const info = knownTabs?.find(t=>t.id===tab.id) ?? await status(session,tab.id)
+      return {...info,...tab}
     }))
-    const host = route(session)?.address || ''
-    return {id:w.window_id,session,host,group:label || session.slice(-8),name:w.label,active:w.focused_block_id,tabs}
+    return item
   }))
 }
 ipcMain.handle('finish',async(_,id,session)=>{
@@ -231,6 +243,7 @@ ipcMain.handle('host',async(_,address)=>{
   }
   remote?.close()
   remote = next
+  listVersion++
   return next?.address || ''
 })
 async function sessionsFor(host) {
@@ -238,14 +251,19 @@ async function sessionsFor(host) {
   if (host && host!==remote) throw Error('Host changed.')
   return sessions.map(s=>({...s,host:host?.address || '',server:host}))
 }
+// A new card or host change invalidates both phases of a board refresh.
+let listVersion = 0
 ipcMain.handle('list',async()=>{
+  const version = ++listVersion
   const endpoints = remote ? [null,remote] : [null]
   const results = await Promise.allSettled(endpoints.map(sessionsFor))
+  if (version!==listVersion) return null
   const sessions = results.flatMap(r=>r.status==='fulfilled'?r.value:[])
-  if (new Set(sessions.map(s=>s.session_id)).size!==sessions.length) throw Error('Duplicate sessions. Is this the same Rex server?')
+  const servers = new Map(sessions.map(s=>[s.session_id,s.server]))
+  if (servers.size!==sessions.length) throw Error('Duplicate sessions. Is this the same Rex server?')
+  for (const [id,child] of watchers) if (servers.get(id)!==routes.get(id)) {watchers.delete(id);child.kill()}
   routes.clear()
-  for (const s of sessions) routes.set(s.session_id,s.server)
-  for (const [id,child] of watchers) if (!sessions.some(s=>s.session_id===id)) {watchers.delete(id);child.kill()}
+  for (const [id,server] of servers) routes.set(id,server)
   const views = await Promise.allSettled(sessions.map(async s=>{
     try { return await view(s) }
     catch (error) {
@@ -254,6 +272,7 @@ ipcMain.handle('list',async()=>{
       throw error
     }
   }))
+  if (version!==listVersion) return null
   const result = views.flatMap(r=>r.status==='fulfilled'?r.value:[])
   const warning = [...results,...views].filter(r=>r.status==='rejected').map(r=>r.reason.message).join(' · ')
   windows.clear()
@@ -270,9 +289,10 @@ ipcMain.handle('directory',async()=>{
   const result = await dialog.showOpenDialog(win,{properties:['openDirectory']})
   return result.filePaths[0]
 })
-ipcMain.handle('createWindow',async(_,{session,label,directory,omp,host})=>{
+ipcMain.handle('createWindow',async(_,{session,group,label,directory,omp,host})=>{
   const server = host ? remote : null
   if (host && server?.address!==host) throw Error('Remote host disconnected.')
+  if (session && routes.has(session) && routes.get(session)!==server) throw Error('Host changed. Refresh the board.')
   const name = label.trim()
   if (name.startsWith('-') || name.length>128) throw Error('Use a name that does not begin with a dash.')
   const cwd = host ? directory.trim() : directory.trim().replace(/^~(?=\/|$)/,app.getPath('home'))
@@ -284,8 +304,22 @@ ipcMain.handle('createWindow',async(_,{session,label,directory,omp,host})=>{
   if (name) args.push(name)
   if (omp) args.push('--','omp')
   const result = JSON.parse(await run(server,...args))
-  if (session) return result.window_id
-  return JSON.parse(await run(server,'session','inspect',result.session_id,'--json')).active_window_id
+  const target = session || result.session_id
+  const {window_id:id,block_ids} = session ? result : result.initial_windows[0]
+  if ((server && server!==remote) || (routes.has(target) && routes.get(target)!==server))
+    return {id,state:null}
+  // Only a single pane has known geometry before the next board refresh.
+  if ((!session && result.initial_windows.length!==1) || block_ids?.length!==1) return {id,state:null}
+  listVersion++
+  routes.set(target,server)
+  const [active] = block_ids
+  const tab = {id:active,rect:[0,0,1,1],layer:0,name:'Pane 1',
+    states:[],updated:0,response:0,finished:0,ompTitle:'',lines:[]}
+  const state = {id,session:target,host:server?.address || '',group:(session?group:name) || target.slice(-8),
+    name:name || `Window ${id.slice(-8)}`,active,tabs:[tab]}
+  windows.set(id,state)
+  watch(target)(active)
+  return {id,state}
 })
 ipcMain.handle('rename',async(_,id,label)=>{
   const item = windows.get(id)
