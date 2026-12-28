@@ -15,6 +15,27 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
     const card = p.locator(`[data-session="${session}"]`)
     await card.locator('.expand').click()
     await card.locator('.xterm-rows').filter({hasText:/π >/}).waitFor()
+    // Compare visible rows, not xterm scrollback or a hidden cached prompt.
+    const checkPrompt = async()=>{
+      await p.waitForFunction(id=>{
+        const rows = document.querySelectorAll(`[data-session="${id}"] .xterm-rows > div`)
+        return [...rows].filter(row=>row.textContent.includes('π >')).length===1
+      },session)
+    }
+    await checkPrompt()
+    for (const target of ['.title','.expand']) {
+      await card.locator('.pane textarea').focus()
+      await p.keyboard.press('Escape')
+      await card.locator('.pane').waitFor({state:'detached'})
+      await card.locator(target).click()
+      await checkPrompt()
+      await p.keyboard.type('render-probe')
+      await card.locator('.xterm-rows').filter({hasText:'render-probe'}).waitFor()
+      await checkPrompt()
+      await p.keyboard.press('Control+u')
+      await card.locator('.xterm-rows').filter({hasText:'render-probe'}).waitFor({state:'detached'})
+    }
+    console.log('PASS: one interactive OMP prompt across cached size changes')
     await app.evaluate(({clipboard,nativeImage})=>{
       global.oldFormats=clipboard.availableFormats().map(f=>[f,clipboard.readBuffer(f)])
       const pixels=Buffer.alloc(240*120*4)
@@ -42,6 +63,9 @@ const profile = fs.mkdtempSync('/tmp/rex-image-profile-')
     await card.locator('.pane').waitFor({state:'detached'})
     await card.locator('.expand').click()
     await check('reopened-image')
+    await p.reload()
+    await card.locator('.expand').click()
+    await check('cold-image')
     await app.evaluate(({clipboard})=>{clipboard.writeText('clipboard-text-check')})
     await p.keyboard.press('Meta+v')
     await card.locator('.xterm-rows').filter({hasText:/clipboard-text-check/}).waitFor()

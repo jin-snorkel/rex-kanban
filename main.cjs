@@ -134,7 +134,7 @@ async function sessionWindows(session) {
   // Rex omits windows after the last window closes, but the session is reusable.
   return (await json('session','inspect',session)).windows ?? []
 }
-async function view({session_id:session,label},only) {
+async function view({session_id:session,label},only,knownTabs) {
   const items = await sessionWindows(session)
   watch(session)
   return Promise.all(items.filter(w=>!only || w.window_id===only).map(async w=>{
@@ -145,8 +145,12 @@ async function view({session_id:session,label},only) {
         return b?.creator_name==='com.superlogical.terminal' ? [{...b,rect,layer:index}] : []
       })
     })
-    const tabs = await Promise.all(panes.map(async (b,j)=>({id:b.block_id,rect:b.rect,layer:b.layer,
-      name:b.label && b.label!=='shell'?b.label:`Pane ${j+1}`,...await status(session,b.block_id)})))
+    // Opening needs current geometry, not another history query for each known pane.
+    const tabs = await Promise.all(panes.map(async (b,j)=>{
+      const info = knownTabs?.find(t=>t.id===b.block_id) ?? await status(session,b.block_id)
+      return {...info,id:b.block_id,rect:b.rect,layer:b.layer,
+        name:b.label && b.label!=='shell'?b.label:`Pane ${j+1}`}
+    }))
     const host = route(session)?.address || ''
     return {id:w.window_id,session,host,group:label || session.slice(-8),name:w.label,active:w.focused_block_id,tabs}
   }))
@@ -157,6 +161,23 @@ ipcMain.handle('finish',async(_,id,session)=>{
   await rex('window','close','-s',session,id)
   windows.delete(id)
   for (const tab of item.tabs) detach(tab.id)
+})
+// Only request older plain-text pages when the user scrolls above xterm's live buffer.
+ipcMain.handle('history',async(_,id,block,cursor)=>{
+  const item = windows.get(id)
+  if (!item?.tabs.some(t=>t.id===block)) throw Error('Pane closed')
+  const page = 32768
+  if (!cursor) {
+    const result = await call(item.session,block,'format',{trim:true,max_bytes:page})
+    if (!result.id) return {text:result.content}
+    cursor = {id:result.id,end:result.total}
+  }
+  const start = Math.max(0,cursor.end-page)
+  const result = await call(item.session,block,'blob_read',{id:cursor.id,offset:start,max_bytes:page*8})
+  const bytes = Buffer.from(result.data).subarray(0,cursor.end-start)
+  const first = start ? bytes.indexOf(10)+1 : 0
+  const end = start+first
+  return {text:bytes.toString('utf8',first),cursor:end && end<cursor.end ? {id:cursor.id,end} : null}
 })
 ipcMain.handle('peek',async(_,id)=>{
   const item = windows.get(id)
@@ -188,7 +209,14 @@ ipcMain.handle('list',async()=>{
   routes.clear()
   for (const s of sessions) routes.set(s.session_id,s.server)
   for (const [id,child] of watchers) if (!sessions.some(s=>s.session_id===id)) {watchers.delete(id);child.kill()}
-  const views = await Promise.allSettled(sessions.map(s=>view(s)))
+  const views = await Promise.allSettled(sessions.map(async s=>{
+    try { return await view(s) }
+    catch (error) {
+      // A session can exit between `ls` and inspection or pane status.
+      if (error.stderr?.trim()===`Error: session target "${s.session_id}" not found`) return []
+      throw error
+    }
+  }))
   const result = views.flatMap(r=>r.status==='fulfilled'?r.value:[])
   const warning = [...results,...views].filter(r=>r.status==='rejected').map(r=>r.reason.message).join(' · ')
   windows.clear()
@@ -274,7 +302,7 @@ ipcMain.handle('change',async(_,id,block)=>{
   if (!tabs.some(t=>t.id===pane)) throw Error('No terminal pane in this window')
   if (block===null) await rex('split','-s',session,'-b',pane)
   else await rex('block','focus','-s',session,pane)
-  const [state] = await view({session_id:session,label:group},id)
+  const [state] = await view({session_id:session,label:group},id,tabs)
   if (!state) throw Error('Window closed')
   windows.set(id,state)
   return state

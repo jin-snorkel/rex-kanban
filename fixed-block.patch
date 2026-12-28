@@ -1,38 +1,122 @@
 --- a/src/attach.rs
 +++ b/src/attach.rs
-@@ -69,3 +69,4 @@
+@@ -68,6 +68,7 @@
+     /// The block the session last had focused. The client switches when that
      /// changes, so a block named on the command line stays on screen until then.
      focus: Option<String>,
 +    pinned: bool,
      target: watch::Sender<String>,
-@@ -134,2 +135,3 @@
+     help: bool,
+     prefix: Prefix,
+@@ -132,17 +133,43 @@
+             frames,
+         },
          focus: target::focused_block(&attached["view"]).ok(),
 +        pinned: block.is_some(),
          target,
-@@ -273,2 +275,5 @@
+         help: false,
+         prefix: args.prefix,
+         out: tokio::io::stdout(),
+     };
+ 
++    // Local reflow and the remote TUI's resize redraw use different grids.
++    // Reconcile once after a burst, without reconnecting the stream.
++    const SETTLE: std::time::Duration = std::time::Duration::from_millis(160);
++    let settle = tokio::time::sleep(std::time::Duration::ZERO);
++    tokio::pin!(settle);
++    let mut resizing = false;
++    let mut initial_resize = None;
+     let exit = loop {
+         tokio::select! {
++            _ = &mut settle, if resizing => {
++                resizing = false;
++                if !a.help {
++                    let content = format_vt(&a.ctl, &a.sid, &a.shown.bid).await?;
++                    // Clear stale cells without resetting Kitty image storage.
++                    a.out.write_all(b"\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J").await?;
++                    a.out.write_all(viewport(&content, a.size.rows).as_bytes()).await?;
++                    a.out.flush().await?;
++                }
++            }
+             f = a.shown.frames.recv() => match f {
+                 Some(Frame::Output(b)) => {
+                     if !a.help {
++                        // A TUI may redraw asynchronously after the initial
++                        // resize. Quiet shells need no second viewport fetch.
++                        if let Some(deadline) = initial_resize.take()
++                            && tokio::time::Instant::now() < deadline && !resizing
++                        {
++                            resizing = true;
++                            settle.as_mut().reset(deadline);
++                        }
+                         a.out.write_all(&b).await?;
+                         a.out.flush().await?;
+                     }
+@@ -154,6 +181,7 @@
+                     if let Err(e) = a.repaint().await {
+                         break Exit::Failed(e);
+                     }
++                    initial_resize = Some(tokio::time::Instant::now() + SETTLE);
+                     // Output that arrived while `format` ran is already in the
+                     // repaint; drawing it again would duplicate it.
+                     let mut ended = None;
+@@ -179,6 +207,8 @@
+             _ = winch.recv() => {
+                 if let Ok(s) = tty::size() {
+                     if a.resize && s != a.size {
++                        resizing = true;
++                        settle.as_mut().reset(tokio::time::Instant::now() + SETTLE);
+                         a.ctl.send_nowait(
+                             "block.method",
+                             json!({"session_id": a.sid, "block_id": a.shown.bid, "method": "resize", "args": size_args(s)}),
+@@ -271,6 +301,9 @@
+ 
+     /// Show whichever block the session now has focused, if that changed.
      async fn follow_focus(&mut self) -> Result<()> {
 +        if self.pinned {
 +            return Ok(());
 +        }
          let view = self.view().await?;
-@@ -310,2 +315,5 @@
+         let focus = target::focused_block(&view).ok();
+         if focus.is_some() && focus != self.focus {
+@@ -308,6 +341,9 @@
+     /// The shown block is gone. Like tmux, move to the block the session
+     /// focuses instead, and end only when there's none left.
      async fn block_ended(&mut self, reason: String) -> Option<Exit> {
 +        if self.pinned {
 +            return Some(Exit::Ended(reason));
 +        }
          let next = match self.view().await {
-@@ -440,10 +448,16 @@
+             Ok(view) => target::focused_block(&view).ok(),
+             Err(_) => None,
+@@ -432,32 +468,49 @@
+ async fn repaint(ctl: &Control, sid: &str, bid: &str, out: &mut Stdout) -> Result<()> {
+     let content = format_vt(ctl, sid, bid).await?;
+     out.write_all(RESET_BEFORE_REPAINT).await?;
+-    out.write_all(content.as_bytes()).await?;
++    out.write_all(viewport(&content, tty::size()?.rows).as_bytes()).await?;
+     out.flush().await?;
+     Ok(())
+ }
+ 
 -/// The terminal's screen, scrollback and state as escape sequences, reading
 -/// every part of a result too large for one reply.
++fn viewport(content: &str, rows: u16) -> &str {
++    let start = content.rmatch_indices('\n').nth(usize::from(rows.saturating_sub(1))).map_or(0, |(i, _)| i + 1);
++    &content[start..]
++}
++
 +/// Fetch a bounded VT tail. Begin on a complete row, never inside an escape.
  pub async fn format_vt(ctl: &Control, sid: &str, bid: &str) -> Result<String> {
 -    let r = ctl.block_method(sid, bid, "format", format_args()).await?;
 +    let mut args = format_args();
-+    args["max_bytes"] = json!(16384);
++    args["max_bytes"] = json!(4096);
 +    let r = ctl.block_method(sid, bid, "format", args).await?;
      let mut content = r["content"].as_str().unwrap_or_default().to_owned();
      if let Some(id) = r["id"].as_u64() {
-+        let start = r["total"].as_u64().unwrap_or(0).saturating_sub(65536);
++        let size = tty::size()?;
++        let budget = (u64::from(size.rows) * u64::from(size.cols) * 4).clamp(8192, 65536);
++        let start = r["total"].as_u64().unwrap_or(0).saturating_sub(budget);
 +        if start > 0 {
 +            content.clear();
 +        }
@@ -41,7 +125,8 @@
              let part = ctl
                  .block_method(
                      sid,
-@@ -452,6 +466,7 @@
+                     bid,
+                     "blob_read",
 -                    json!({"id": id, "offset": content.len(), "max_bytes": FORMAT_MAX_BYTES}),
 +                    json!({"id": id, "offset": offset, "max_bytes": FORMAT_MAX_BYTES}),
                  )
@@ -50,7 +135,7 @@
 +            offset += data.len() as u64;
              content.push_str(data);
              if part["eof"].as_bool().unwrap_or(true) || data.is_empty() {
-@@ -459,4 +474,7 @@
+                 break;
              }
          }
 +        if start > 0 && let Some(n) = content.find('\n') {
@@ -58,3 +143,131 @@
 +        }
      }
      Ok(content)
+ }
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -7,7 +7,7 @@
+ //!   16-byte ticket from `data.connect`, base64url-decoded.
+ //! * The server answers with a binary WELCOME (opcode `0x81`, 32 bytes) or a
+ //!   REJECT.
+-//! * Next comes one `GHOSTSNP...` frame, a libghostty snapshot of the
++//! * Next comes a `GHOSTSNP...` byte stream, a libghostty snapshot of the
+ //!   terminal, which this client doesn't decode (it repaints from `format`
+ //!   instead).
+ //! * Every frame after that is the program's raw output, VT bytes as written to
+@@ -26,7 +26,6 @@
+ const SUBPROTOCOL: &str = "rex.data.terminal.v1";
+ const OP_HELLO: u8 = 0x01;
+ const OP_WELCOME: u8 = 0x81;
+-const SNAPSHOT_MAGIC: &[u8] = b"GHOSTSNP";
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum Frame {
+@@ -49,22 +48,27 @@
+     let mut conn = ws::connect(sock, "/api/data", SUBPROTOCOL).await?;
+     conn.send(Message::Binary(hello.into())).await?;
+ 
+-    loop {
++    let nonce = loop {
+         match conn
+             .next()
+             .await
+             .ok_or_else(|| anyhow!("data stream closed during handshake"))??
+         {
+-            Message::Binary(b) if b.first() == Some(&OP_WELCOME) => break,
++            Message::Binary(b) if b.first() == Some(&OP_WELCOME) && b.len() == 32 => {
++                break u64::from_le_bytes(b[24..32].try_into()?);
++            }
+             Message::Binary(b) => bail!("data stream rejected: {}", hex(&b)),
+             Message::Text(t) => bail!("data stream rejected: {t}"),
+             Message::Close(c) => bail!("data stream closed during handshake: {c:?}"),
+             _ => continue,
+         }
+-    }
++    };
+ 
+     let (tx, rx) = mpsc::unbounded_channel();
+     tokio::spawn(async move {
++        let mut initial = true;
++        let marker = format!("\x1b_rex1;{nonce};");
++        let mut matched = 0;
+         let reason = loop {
+             let next = tokio::select! {
+                 n = conn.next() => n,
+@@ -73,7 +77,18 @@
+             };
+             match next {
+                 Some(Ok(Message::Binary(b))) => {
+-                    if tx.send(classify(b.into())).is_err() {
++                    let Some(output) = after_snapshot(&b, marker.as_bytes(), &mut matched) else {
++                        continue;
++                    };
++                    // The resize marker orders the snapshot before live output.
++                    // Earlier formatting races the TUI's first size change.
++                    if initial {
++                        initial = false;
++                        if tx.send(Frame::Snapshot).is_err() {
++                            return;
++                        }
++                    }
++                    if !output.is_empty() && tx.send(Frame::Output(output.to_vec())).is_err() {
+                         return;
+                     }
+                 }
+@@ -103,13 +118,24 @@
+     Ok(hello)
+ }
+ 
+-/// What a frame after the handshake is.
+-pub fn classify(b: Vec<u8>) -> Frame {
+-    if b.starts_with(SNAPSHOT_MAGIC) {
+-        Frame::Snapshot
+-    } else {
+-        Frame::Output(b)
++/// Rex sends a nonce-tagged resize APC immediately after the snapshot. Neither
++/// its prefix nor its terminator is guaranteed to align with a WebSocket frame.
++fn after_snapshot<'a>(bytes: &'a [u8], marker: &[u8], matched: &mut usize) -> Option<&'a [u8]> {
++    if *matched == marker.len() + 2 {
++        return Some(bytes);
+     }
++    for (i, &byte) in bytes.iter().enumerate() {
++        if *matched < marker.len() {
++            // ESC occurs only at the start of the marker.
++            *matched = if byte == marker[*matched] { *matched + 1 } else { usize::from(byte == 27) };
++        } else if *matched == marker.len() + 1 && byte == b'\\' {
++            *matched += 1;
++            return Some(&bytes[i + 1..]);
++        } else {
++            *matched = marker.len() + usize::from(byte == 27);
++        }
++    }
++    None
+ }
+ 
+ fn hex(b: &[u8]) -> String {
+@@ -144,16 +170,14 @@
+     }
+ 
+     #[test]
+-    fn snapshots_are_told_apart_from_output() {
+-        assert_eq!(classify(b"GHOSTSNP\x01\x00\x01".to_vec()), Frame::Snapshot);
+-        assert_eq!(
+-            classify(b"\x1b[Hhello".to_vec()),
+-            Frame::Output(b"\x1b[Hhello".to_vec())
+-        );
+-        assert_eq!(
+-            classify(b"GHOST".to_vec()),
+-            Frame::Output(b"GHOST".to_vec())
+-        );
+-        assert_eq!(classify(Vec::new()), Frame::Output(Vec::new()));
++    fn snapshot_boundary_can_split_at_any_byte() {
++        let stream = b"GHOSTSNP\0\x1b_rex1;12;{}\x1b\\binary\x1b_rex1;123;{}\x1b\\live";
++        for i in 0..=stream.len() {
++            let mut matched = 0;
++            let output: Vec<_> = [&stream[..i], &stream[i..]].into_iter()
++                .filter_map(|part| after_snapshot(part, b"\x1b_rex1;123;", &mut matched))
++                .flatten().copied().collect();
++            assert_eq!(output, b"live");
++        }
+     }
+ }

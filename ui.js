@@ -225,6 +225,8 @@ function sortLane(lane) {
   items.forEach((item,index)=>item.style.order=index+1)
 }
 const terminals = new Map()
+// Keep a few detached viewers warm, without resizing their PTYs to hidden DOM bounds.
+const parked = new Map()
 function age(el) {
   const minutes = Math.max(0, Math.floor((Date.now()-Number(el.dataset.since))/60000))
   el.textContent = minutes<1?'Just now':minutes<60?`${minutes}m ago`:minutes<1440?`${Math.floor(minutes/60)}h ago`:`${Math.floor(minutes/1440)}d ago`
@@ -559,6 +561,8 @@ function create({id,name,session}) {
   }
   function removePane(block) {
     const viewer = viewers.get(block)
+    clearTimeout(viewer.expiry)
+    parked.delete(block)
     board.detach(block)
     terminals.delete(block)
     viewers.delete(block)
@@ -566,9 +570,19 @@ function create({id,name,session}) {
     viewer.terminal.dispose()
     viewer.el.remove()
   }
-  function close() {
+  function close(dispose=false) {
     opened = false
-    for (const block of viewers.keys()) removePane(block)
+    for (const [block,viewer] of viewers) {
+      if (dispose) { removePane(block); continue }
+      if (parked.has(block)) continue
+      viewer.endHistory()
+      viewer.observer.disconnect()
+      viewer.el.remove()
+      const release = ()=>removePane(block)
+      viewer.expiry = setTimeout(release,60000)
+      parked.set(block,release)
+      if (parked.size>3) parked.values().next().value()
+    }
     term = null
     size(false)
     render({active,tabs})
@@ -584,15 +598,77 @@ function create({id,name,session}) {
     const fit = new FitAddon()
     terminal.loadAddon(fit)
     const observer = new ResizeObserver(()=>fit.fit())
-    const viewer = {terminal,observer,el,fit}
+    let history
+    function endHistory() {
+      history?.remove()
+      history = null
+    }
+    async function showHistory() {
+      const panel = document.createElement('div')
+      panel.className = 'history'
+      const back = document.createElement('button')
+      back.textContent = 'Back to live · Esc'
+      back.onclick = ()=>{endHistory();terminal.focus()}
+      const text = document.createElement('pre')
+      text.tabIndex = 0
+      panel.append(back,text)
+      el.append(panel)
+      history = panel
+      panel.onkeydown = event=>{
+        if (event.key==='Escape') {event.stopPropagation();back.click()}
+        else if (event.key.startsWith('Arrow')) event.stopPropagation()
+      }
+      text.focus()
+      let cursor, loading = false
+      async function load() {
+        if (loading) return
+        loading = true
+        try {
+          const page = await board.history(id,block,cursor)
+          if (history!==panel) return
+          const height = text.scrollHeight
+          text.prepend(page.text.replace(/(?:\u{10eeee}\p{M}*)+/gu,'[Image]'))
+          text.scrollTop = cursor ? text.scrollHeight-height : text.scrollHeight-text.clientHeight-45
+          cursor = page.cursor
+        } catch(error) {
+          if (history===panel) text.prepend(error.message+'\\n')
+          cursor = null
+        } finally { loading = false }
+      }
+      text.onscroll = ()=>{if (cursor && text.scrollTop<80) load()}
+      text.onwheel = e=>{
+        if (e.deltaY>0 && text.scrollTop+text.clientHeight>=text.scrollHeight-1) {
+          e.preventDefault()
+          back.click()
+        }
+      }
+      await load()
+    }
+    el.addEventListener('wheel',event=>{
+      if (history || event.deltaY>=0 || terminal.buffer.active.viewportY || terminal.buffer.active.type==='alternate' || terminal.modes.mouseTrackingMode!=='none') return
+      event.preventDefault()
+      event.stopPropagation()
+      showHistory()
+    },{capture:true,passive:false})
+    const viewer = {terminal,observer,el,fit,endHistory}
     viewers.set(block,viewer)
     terminals.set(block,data=>{
       if (data===null) {
         removePane(block)
-        if (!viewers.size) close()
-        $('.error').textContent = 'Pane disconnected. Select its tab to reconnect.'
+        if (opened) {
+          if (!viewers.size) close()
+          $('.error').textContent = 'Pane disconnected. Select its tab to reconnect.'
+        }
+      } else if (el.style.opacity==='0') {
+        terminal.write(data,()=>{
+          if (el.style.opacity==='0') {
+            terminal.scrollToBottom()
+            el.style.opacity = ''
+          }
+        })
       } else terminal.write(data)
     })
+    el.style.opacity = '0'
     terminal.open(el)
     terminal.loadAddon(new ImageAddon({storageLimit:32,enableSizeReports:false}))
     terminal.onResize(({cols,rows})=>board.resize(block,cols,rows))
@@ -636,9 +712,21 @@ function create({id,name,session}) {
       const {terminal,el,observer,fit} = existing || mountPane(tab.id)
       const [x,y,w,h] = tab.rect
       Object.assign(el.style,{left:`${100*x}%`,top:`${100*y}%`,width:`${100*w}%`,height:`${100*h}%`})
-      if (!existing) {
+      if (!existing || parked.delete(tab.id)) {
+        if (existing) {
+          clearTimeout(existing.expiry)
+          screen.append(el)
+        }
         fit.fit()
-        board.attach(id,tab.id,terminal.cols,terminal.rows)
+        if (existing) {
+          // Reparenting resets the DOM scroll position. Let xterm consume
+          // that scroll event before pinning the newly fitted grid to the tail.
+          requestAnimationFrame(()=>{
+            if (!el.isConnected) return
+            terminal.scrollToBottom()
+            terminal.refresh(0,terminal.rows-1)
+          })
+        } else board.attach(id,tab.id,terminal.cols,terminal.rows)
         observer.observe(el)
       }
     }
@@ -662,7 +750,7 @@ function create({id,name,session}) {
   }
   $('.add').onclick = () => open(null)
   expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
-  return {render,filter,open,expand:()=>open(undefined,true),back(){close();title.focus()},remove(){close();card.remove()},
+  return {render,filter,open,expand:()=>open(undefined,true),back(){close();title.focus()},remove(){close(true);card.remove()},
     update(block,info) {
       const tab = tabs.find(t=>t.id===block)
       if (tab && (!info.updated || info.updated>=tab.updated)) {

@@ -10,6 +10,18 @@ fi
 if ! test -f "$src/terminal.js" || test "$src/src.tgz" -nt "$src/terminal.js" || test setup.sh -nt "$src/terminal.js"; then
   echo "9e46c2d8b2ed8134d7211ff0015a4ac3d40133385ffc7486c375b5924370b977  $src/src.tgz" | shasum -a 256 -c -
   tar xzf "$src/src.tgz" -C "$src" --strip-components 1
+  # OMP transmits Kitty virtual images during the temporary resize screen,
+  # then references them from normal-screen placeholders. Keep those IDs.
+  patch -s -d "$src" -p1 <<'PATCH'
+--- a/addons/addon-image/src/ImageStorage.ts
++++ b/addons/addon-image/src/ImageStorage.ts
+@@ -156,4 +156,4 @@
+     for (const [id, spec] of this._images.entries()) {
+-      if (spec.bufferType === 'alternate') {
++      if (spec.bufferType === 'alternate' && !spec.virtual) {
+         spec.marker?.dispose();
+         zero.push(id);
+PATCH
   NODE_PATH="$PWD/$src/src" node_modules/.bin/esbuild --bundle --global-name=RexTerminal \
     --tsconfig-raw='{"compilerOptions":{"experimentalDecorators":true,"useDefineForClassFields":false}}' \
     --outfile="$src/terminal.js" <<'JS'
