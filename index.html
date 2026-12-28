@@ -65,9 +65,28 @@ header #remote{margin-left:0}
 #tailnet{width:min(390px,85vw)}
 #tailnet form{display:grid;gap:12px}
 #tailnet input{display:block;width:100%;margin-top:6px}
+#filterTags{margin-left:auto;max-width:30vw;overflow:hidden;text-overflow:ellipsis}
+#filterTags::after,.tags::after{font-size:10px;margin-left:5px;color:#999ca8}
+#filterTags::after{content:'⌘F'}
+.tags::after{content:'⌘T'}
+.tagLine{display:flex;align-items:center;padding-right:7px}
+.tagLine .group{min-width:0;padding-top:0;overflow:hidden;white-space:nowrap}
+.tags{margin-left:auto;max-width:65%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
+.tags[data-assigned],.closed small{color:#bdc3ff}
+.closed small{margin-left:8px}
+#tagPicker{width:min(340px,95vw);padding:12px}
+#tagPicker.filtering{margin:84px 12px 0 auto}
+#tagPicker.filtering::backdrop{background:transparent}
+#tagPicker input{margin:8px 0}
+#tagOptions{max-height:42vh;overflow:auto}
+#tagOptions button{display:block;width:100%;text-align:left;overflow-wrap:anywhere}
+#tagOptions [aria-selected=true]{background:#2d3354;color:white}
+#tagPicker small{display:block;color:#adb0ba;margin-top:8px}
+#tagPicker .danger{color:#ff968b}
+@media(max-width:540px){#boards{flex-wrap:wrap}#names{order:1;width:100%}#filterTags{max-width:36vw}}
 </style></head><body>
 <header><img src="assets/icon.png" alt="" width="28" height="28"><b></b> / Windows <span id="total"></span><button id="refresh">Refresh</button><button id="remote">Tailscale</button></header>
-<nav id="boards" aria-label="Boards"><button id="create" aria-keyshortcuts="Meta+N">+ New card</button><div id="names"></div><button id="new">+ New board</button></nav>
+<nav id="boards" aria-label="Boards"><button id="create" aria-keyshortcuts="Meta+N">+ New card</button><div id="names"></div><button id="new">+ New board</button><button id="filterTags" aria-keyshortcuts="Meta+F">Filter tags</button></nav>
 <dialog><form><label>Board name<input required maxlength="40" autocomplete="off" autofocus></label><div><button type="button">Cancel</button> <button type="submit">Create</button></div></form></dialog>
 <div class="error" role="alert"></div>
 <dialog id="finishWindow"><form method="dialog">
@@ -76,6 +95,11 @@ Closing ends all running programs in every pane of this window. You can’t reop
 <div><button value="close" autofocus>Close window</button><button value="cancel">Cancel</button></div>
 </form></dialog>
 <dialog id="peek"><b></b><pre></pre></dialog>
+<dialog id="tagPicker" aria-labelledby="tagLabel">
+<label id="tagLabel" for="tagQuery"></label>
+<input id="tagQuery" role="combobox" aria-controls="tagOptions" aria-expanded="true" aria-autocomplete="list" maxlength="40" autocomplete="off" autofocus>
+<div id="tagOptions" role="listbox"></div><small aria-live="polite"></small>
+</dialog>
 <dialog id="tailnet"><form>
 <label>Rex Tailscale HTTPS address<input name="address" placeholder="https://rex.tail1234.ts.net" required autofocus></label>
 <span>On the remote host, run <code>rex server tailscale pair --json</code>.</span>
@@ -90,7 +114,7 @@ Closing ends all running programs in every pane of this window. You can’t reop
 <div class="error" role="alert"></div><div><button type="button" id="cancelCard">Cancel</button> <button type="submit">Create card</button></div>
 </form></dialog>
 <main><article><h2>Working <span></span></h2></article><article><h2>Needs me <span></span></h2></article><article><h2>Done <span></span></h2></article></main>
-<template><div class="card"><div class="group"></div><section><button class="title"></button><input class="rename" aria-label="Window name" maxlength="128" hidden><span></span><time></time><button class="expand" title="Expand">⤢</button><button class="finish"></button></section>
+<template><div class="card"><div class="tagLine"><div class="group"></div><button class="tags" aria-keyshortcuts="Meta+T">Tags</button></div><section><button class="title"></button><input class="rename" aria-label="Window name" maxlength="128" hidden><span></span><time></time><button class="expand" title="Expand">⤢</button><button class="finish"></button></section>
 <div class="preview"></div>
 <nav><div class="tabs"></div><button class="reply" title="Quick reply (R)">Reply</button><button class="add" aria-label="New terminal" title="New terminal">+</button></nav>
 <form class="composer" hidden><textarea rows="2" aria-label="Reply to OMP" placeholder="Reply to OMP"></textarea><div><select aria-label="Target pane"></select><button type="button">Cancel</button><button type="submit">Send</button></div></form>

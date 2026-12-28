@@ -17,12 +17,142 @@ const boards = JSON.parse(saved.boards)
 let selected = Number(saved.selectedBoard || 0)
 const assignment = id => Number(saved[`board:${id}`] || 0)
 const confirmationDialog = document.querySelector('#finishWindow')
+// One SQLite state row per tag, including tags with no remaining cards.
+const tags = new Map(Object.entries(saved).filter(([key])=>key.startsWith('tag:'))
+  .map(([key,value])=>[key.slice(4),new Set(JSON.parse(value))]))
+const tagsFor = id=>[...tags.keys()].filter(name=>tags.get(name).has(id))
+function setTag(name,ids) {
+  save(`tag:${name}`,ids ? JSON.stringify([...ids]) : null)
+  if (ids) tags.set(name,ids)
+  else tags.delete(name)
+}
+const filterTags = document.querySelector('#filterTags')
+const picker = document.querySelector('#tagPicker')
+const query = picker.querySelector('input')
+const options = picker.querySelector('#tagOptions')
+const help = picker.querySelector('small')
+let tagFilter = '', previewTags = null
+function matchesTags(id) {
+  if (previewTags) return previewTags.some(name=>tags.get(name).has(id))
+  return !tagFilter || tags.get(tagFilter).has(id)
+}
+function applyTags() {
+  filterTags.textContent = tagFilter ? `#${tagFilter}` : 'Filter tags'
+  filterTags.setAttribute('aria-pressed',!!tagFilter)
+  for (const card of cards.values()) card.filter()
+  showHistory()
+  count()
+}
+function openTags(id) {
+  const editing = !!id
+  let choices, index, deleting
+  picker.classList.toggle('filtering',!editing)
+  picker.querySelector('label').textContent = editing ? 'Card tags' : 'Filter board by tag'
+  query.placeholder = editing ? 'Find or create a tag' : 'Find a tag'
+  query.value = ''
+  function highlight(next) {
+    index = next
+    const active = options.children[index]
+    for (const row of options.children) row.setAttribute('aria-selected',row===active)
+    if (active) {
+      query.setAttribute('aria-activedescendant',active.id)
+      active.scrollIntoView({block:'nearest'})
+    } else query.removeAttribute('aria-activedescendant')
+  }
+  function suggest() {
+    deleting = false
+    help.classList.remove('danger')
+    const text = query.value.trim()
+    const lower = text.toLowerCase()
+    choices = [...tags.keys()].filter(name=>name.toLowerCase().includes(lower)).sort((a,b)=>a.localeCompare(b))
+    const exact = choices.findIndex(name=>name.toLowerCase()===lower)
+    if (exact>0) choices.unshift(...choices.splice(exact,1))
+    if (editing && text && exact<0) choices.push(text)
+    if (!editing) {
+      previewTags = text ? choices : null
+      if (!text) choices.unshift('')
+      applyTags()
+    }
+    options.replaceChildren(...choices.map((name,i)=>{
+      const row = document.createElement('button')
+      row.tabIndex = -1
+      row.id = `tag-${i}`
+      row.setAttribute('role','option')
+      const checked = editing ? tags.get(name)?.has(id) : name===tagFilter
+      row.textContent = !name ? 'All cards' : !tags.has(name) ? `Create “${name}”`
+        : `${checked ? '✓ ' : ''}#${name}`
+      row.onmousedown = e=>e.preventDefault()
+      row.onclick = ()=>{if (!deleting) {highlight(i);choose()}}
+      return row
+    }))
+    help.textContent = !choices.length ? (editing?'Type a name to create a tag':'No matching tags')
+        : editing ? '↑↓ Select · ↵ Toggle or create · ⌘⌫ Delete everywhere · Esc Done' : '↑↓ Select · ↵ Apply · Esc Cancel'
+    highlight(0)
+  }
+  function choose() {
+    const name = choices[index]
+    if (name===undefined) return
+    if (!editing) {
+      tagFilter = name
+      picker.close()
+      return
+    }
+    if (deleting) {
+      setTag(name,null)
+      if (tagFilter===name) tagFilter = ''
+    } else {
+      const ids = tags.get(name) || new Set()
+      if (ids.has(id)) ids.delete(id)
+      else ids.add(id)
+      setTag(name,ids)
+    }
+    applyTags()
+    query.value = ''
+    suggest()
+    highlight(Math.max(0,choices.indexOf(name)))
+    query.focus()
+  }
+  query.oninput = suggest
+  picker.onkeydown = e=>{
+    if (e.isComposing) return
+    const name = choices[index]
+    if (e.key==='Enter') {
+      e.preventDefault()
+      if (!e.repeat) choose()
+    } else if (deleting) {
+      if (e.key==='Escape') { e.preventDefault(); suggest() }
+      else if (e.key!=='Tab') e.preventDefault()
+    } else if (editing && e.metaKey && e.key==='Backspace' && tags.has(name)) {
+      e.preventDefault()
+      deleting = true
+      help.classList.add('danger')
+      help.textContent = `Delete “${name}” from all boards? ↵ Delete · Esc Cancel`
+    } else if (choices.length && ['ArrowUp','ArrowDown'].includes(e.key)) {
+      e.preventDefault()
+      highlight((index+(e.key==='ArrowUp'?-1:1)+choices.length)%choices.length)
+    }
+  }
+  picker.onclick = e=>{
+    if (e.target===picker && !picker.matches(':hover')) picker.close()
+  }
+  picker.onclose = ()=>{
+    previewTags = null
+    applyTags()
+  }
+  picker.showModal()
+  suggest()
+}
+filterTags.onclick = ()=>{
+  const expanded = document.querySelector('.big')
+  if (expanded) cards.get(expanded.dataset.window).back()
+  openTags()
+}
 function showHistory() {
   for (const el of lanes[2].querySelectorAll('.closed')) el.remove()
   for (const key of Object.keys(saved)) {
     if (!key.startsWith('closed:')) continue
     const id = key.slice(7)
-    if (assignment(id)!==selected) continue
+    if (assignment(id)!==selected || !matchesTags(id)) continue
     const {name,group,at} = JSON.parse(saved[key])
     const row = document.createElement('div')
     row.className = 'card closed'
@@ -34,10 +164,14 @@ function showHistory() {
     remove.onclick = ()=>{
       save(key,null)
       save(`board:${id}`,null)
+      for (const [name,ids] of tags) if (ids.delete(id)) setTag(name,ids)
       row.remove()
       count()
     }
     row.append(remove,name)
+    const labels = document.createElement('small')
+    labels.textContent = tagsFor(id).map(name=>`#${name}`).join(' ')
+    row.append(labels)
     lanes[2].append(row)
   }
   sortLane(lanes[2])
@@ -50,12 +184,11 @@ function count() {
   totals.forEach((n,i)=>names.children[i].querySelector('span').textContent=n)
 }
 function selectBoard(index) {
+  if (selected!==index) tagFilter = ''
   selected = index
   save('selectedBoard',index)
   Array.from(names.children).forEach((button,i)=>button.setAttribute('aria-pressed',i===index))
-  for (const card of cards.values()) card.filter()
-  showHistory()
-  count()
+  applyTags()
   names.children[index].scrollIntoView({inline:'nearest',block:'nearest'})
   window.scrollTo(0,0)
 }
@@ -200,6 +333,7 @@ newCard.querySelector('form').onsubmit = async e=>{
     const id = await board.createWindow({session,host:fields.host.value,label:fields.label.value,directory:fields.directory.value,omp:fields.program.value==='OMP'})
     save('lastSession',session)
     save(`board:${id}`,selected)
+    if (tagFilter) { tagFilter = ''; applyTags() }
     newCard.close()
     document.querySelector('.big .expand')?.click()
     await refreshWindows()
@@ -208,10 +342,26 @@ newCard.querySelector('form').onsubmit = async e=>{
   finally { submit.disabled = false }
 }
 document.addEventListener('keydown',e=>{
-  if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.key.toLowerCase()!=='n') return
+  if (e.isComposing || e.ctrlKey || e.altKey || e.shiftKey || document.querySelector('dialog[open]')) return
+  if (!e.metaKey) {
+    if (e.key==='Escape' && tagFilter && !document.querySelector('.big') && !e.target.matches('input,textarea,select')) {
+      e.preventDefault()
+      tagFilter = ''
+      applyTags()
+    }
+    return
+  }
+  const key = e.key.toLowerCase()
+  if (!['n','f','t'].includes(key)) return
   e.preventDefault()
   e.stopPropagation()
-  if (!e.repeat && !document.querySelector('dialog[open]')) createButton.click()
+  if (e.repeat) return
+  if (key==='n') createButton.click()
+  else if (key==='f') filterTags.click()
+  else {
+    const card = e.target.closest('.card[data-window]') || document.querySelector('.big')
+    if (card) openTags(card.dataset.window)
+  }
 },true)
 const priority = ['blocked','error','working','done']
 const summarize = states => priority.find(s=>states.includes(s)) || 'idle'
@@ -329,6 +479,7 @@ function create({id,name,session}) {
         const big = card.classList.contains('big')
         close()
         if (assignment(target)!==selected) selectBoard(assignment(target))
+        else if (!matchesTags(target)) { tagFilter = ''; applyTags() }
         await next.open(undefined,big)
         return
       }
@@ -377,8 +528,14 @@ function create({id,name,session}) {
       event.dataTransfer.setDragImage(card,14,14)
     }
   }
+  const tagButton = $('.tags')
+  tagButton.onclick = ()=>openTags(id)
   function filter() {
-    card.hidden = assignment(id)!==selected
+    const labels = tagsFor(id).map(name=>`#${name}`).join(' ')
+    tagButton.textContent = labels || 'Tags'
+    tagButton.title = labels || 'Edit tags'
+    tagButton.toggleAttribute('data-assigned',!!labels)
+    card.hidden = assignment(id)!==selected || !matchesTags(id)
     if (card.hidden && term) close()
   }
   filter()
