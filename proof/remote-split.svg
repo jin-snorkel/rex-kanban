@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Rex Kanban · Remote split sequence" viewBox="0 0 820 410" width="820" height="410" data-kind="sequence">
+<title>Rex Kanban · Remote split sequence</title><desc>Terminal connected</desc>
+<defs><marker id="tip" orient="auto" refX="8" refY="4" markerWidth="8" markerHeight="8"><path d="M0 0L8 4L0 8Z" fill="#36598a"/></marker></defs>
+<rect width="820" height="410" fill="#ffffff"/>
+<g font-family="DejaVu Sans" font-size="14" fill="#182d48" text-anchor="middle">
+<text data-role="title" x="410" y="34" font-weight="bold" font-size="20">Rex Kanban · Remote split sequence</text>
+<g font-weight="bold"><text data-role="actor" x="106" y="74">Card renderer</text><text data-role="actor" x="410" y="74">Electron main</text><text data-role="actor" x="714" y="74">Rex server</text></g>
+<path stroke="#b2c2d7" d="M106 85V357M410 85V357M714 85V357"/>
+<g data-edge="m0"><path d="M106 127H409" stroke="#36598a" stroke-width="2" marker-end="url(#tip)"/><text data-role="edge" x="258" y="116">Send split request over IPC</text></g>
+<g data-edge="m1"><path d="M410 169H713" stroke="#36598a" stroke-width="2" marker-end="url(#tip)"/><text data-role="edge" x="562" y="158">Call Rex split with the block ID</text></g>
+<g data-edge="m2"><path d="M714 211H411" stroke="#36598a" stroke-width="2" marker-end="url(#tip)"/><text data-role="edge" x="562" y="200">Send updated layout and focus</text></g>
+<g data-edge="m3"><path d="M410 253H107" stroke="#36598a" stroke-width="2" marker-end="url(#tip)"/><text data-role="edge" x="258" y="242">Return panes to the renderer</text></g>
+<g data-edge="m4"><path d="M106 295H713" stroke="#36598a" stroke-width="2" marker-end="url(#tip)"/><text data-role="edge" x="410" y="284">Attach through the Rex viewer</text></g>
+<g data-edge="m5"><path d="M714 337H107" stroke="#36598a" stroke-width="2" marker-end="url(#tip)"/><text data-role="edge" x="410" y="326">Stream terminal output to the active pane</text></g>
+<text data-role="key" x="410" y="384" font-weight="bold">Terminal connected</text></g></svg>
