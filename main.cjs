@@ -29,6 +29,9 @@ function route(session) {
   if (host===undefined || (host && host!==remote)) throw Error('Host disconnected. Refresh the board.')
   return host
 }
+function assertHost(session,host) {
+  if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+}
 const flags = host=>host ? ['-S',host.socket,'--autostart=false'] : []
 const run = async (host,...args)=>(await exec('rex',[...flags(host),...args],{env})).stdout
 const rex = (...args)=>run(route(args[0]==='session'?args[2]:args[args.indexOf('-s')+1]),...args)
@@ -195,24 +198,17 @@ function applyLayout(item,window) {
   }
   const state = windowItem(session,group,window)
   const known = new Map(tabs.map(tab=>[tab.id,tab]))
-  const unknown = []
-  state.tabs = state.tabs.map(tab=>{
-    const info = known.get(tab.id)
-    if (info) return {...info,...tab}
-    unknown.push(tab.id)
-    return {...emptyStatus(),...tab}
-  })
+  state.tabs = state.tabs.map(tab=>({...(known.get(tab.id) ?? emptyStatus()),...tab}))
   windows.set(id,state)
   for (const tab of tabs) if (!state.tabs.some(t=>t.id===tab.id)) detach(tab.id)
-  if (unknown.length) unknown.forEach(watch(session))
+  for (const tab of state.tabs) if (!known.has(tab.id)) watch(session)(tab.id)
   return state
 }
 ipcMain.handle('finish',async(_,id,session)=>{
   const item = windows.get(id)
   if (!item || item.session!==session) throw Error('Window changed. Refresh the board.')
   await rex('window','close','-s',session,id)
-  windows.delete(id)
-  for (const tab of item.tabs) detach(tab.id)
+  applyLayout(windows.get(id) ?? item)
 })
 // The cursor belongs to the same immutable VT snapshot as the initial paint.
 ipcMain.handle('history',async(_,id,block)=>{
@@ -367,14 +363,14 @@ ipcMain.handle('shortcut',async(_,id,pane,action)=>{
   } else if (action==='pane' || action==='window') {
     const snapshot = await json('session','inspect',session)
     const current = snapshot.windows?.find(w=>w.window_id===id)
-    if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+    assertHost(session,host)
     if (snapshot.active_window_id!==id || current?.focused_block_id!==pane)
       throw Error('Rex focus changed. Select the pane again.')
     if (action==='pane') await rex('block','close','-s',session,pane)
     else await rex('window','close','-s',session,id)
   } else if (action==='o' || ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(action)) {
     await rex('block','focus','-s',session,pane)
-    if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+    assertHost(session,host)
     const direction = action==='o' ? {} : {direction:action.slice(5).toLowerCase()}
     await rex('api','call','-s',session,action==='o'?'session.focus_next_pane':'session.focus_direction',JSON.stringify({...direction,wrap:true}))
   } else if (/^[np0-9]$/.test(action)) {
@@ -386,9 +382,9 @@ ipcMain.handle('shortcut',async(_,id,pane,action)=>{
     if (!target) throw Error('No such window in this Rex session.')
     return {target:target.window_id}
   } else throw Error('Unknown shortcut')
-  if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+  assertHost(session,host)
   const window = action==='window' ? undefined : (await sessionWindows(session)).find(w=>w.window_id===id)
-  if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+  assertHost(session,host)
   const current = windows.get(id)
   return {state:current && applyLayout(current,window)}
 })
@@ -401,9 +397,9 @@ ipcMain.handle('change',async(_,id,block)=>{
   if (!tabs.some(t=>t.id===pane)) throw Error('No terminal pane in this window')
   if (block===null) await rex('split','-s',session,'-b',pane)
   else await rex('block','focus','-s',session,pane)
-  if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+  assertHost(session,host)
   const window = (await sessionWindows(session)).find(w=>w.window_id===id)
-  if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+  assertHost(session,host)
   const current = windows.get(id)
   if (!window || !current) throw Error('Window closed')
   if (block!==null && current!==item) return current
