@@ -49,6 +49,8 @@ time{white-space:nowrap;font-size:11px;color:#b2b5c0}
 #newCard input{margin:5px 0 12px}
 #browse{float:right;color:#bdc3ff;padding:0}
 #newCard .error{text-align:left}
+#connecting{width:calc(100% - 12px);height:calc(100% - 12px);max-width:none;max-height:none;overflow-wrap:anywhere}
+#connecting[open]{display:grid;place-content:center;justify-items:center;gap:12px}
 .title{scroll-margin-top:45px}
 .card{scroll-margin-top:42px}
 .closed{padding:8px 12px;overflow-wrap:anywhere;color:#abaeba}
@@ -69,6 +71,8 @@ header #remote{margin-left:0}
 #filterTags::after{content:'⌘F'}
 .tags::after{content:'⌘T'}
 .tagLine{display:flex;align-items:center;padding-right:7px}
+.hostBadge{flex:none;margin-left:9px;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:600;line-height:14px;background:#163730;color:#87e4c1}
+.hostBadge.remote{background:#252e51;color:#b3c5ff}
 .tagLine .group{min-width:0;padding-top:0;overflow:hidden;white-space:nowrap}
 .tags{margin-left:auto;max-width:65%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
 .tags[data-assigned],.closed small{color:#bdc3ff}
@@ -83,8 +87,19 @@ header #remote{margin-left:0}
 #tagPicker small{display:block;color:#adb0ba;margin-top:8px}
 #tagPicker .danger{color:#ff968b}
 @media(max-width:540px){#boards{flex-wrap:wrap}#names{order:1;width:100%}#filterTags{max-width:36vw}}
+#palette{width:min(550px,94vw);margin:10vh auto 0;padding:8px}
+#palette input{margin:0 0 6px;font-size:15px;padding:10px}
+#results{max-height:55vh;overflow:auto;scrollbar-width:thin}
+#results button{display:flex;align-items:center;gap:10px;text-align:left;width:100%;padding:7px 9px;color:#eee}
+#results [aria-selected=true]{background:#2d3354}
+#results div{min-width:0;flex:1}
+#results b,#results span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#results span{margin-top:2px;color:#b4b6c2}
+#palette footer{border-top:1px solid #31343a;margin-top:5px;padding:7px 6px 0;font-size:11px;color:#b4b6c2}
+#search{white-space:nowrap}
+@media(max-width:540px){header{padding:0 6px}header b,#search span{display:none}}
 </style></head><body>
-<header><img src="assets/icon.png" alt="" width="28" height="28"><b></b> / Windows <span id="total"></span><button id="refresh">Refresh</button><button id="remote">Tailscale</button></header>
+<header><img src="assets/icon.png" alt="" width="28" height="28"><b></b> / Windows <span id="total"></span><button id="search" aria-keyshortcuts="Meta+K" aria-label="Search cards and commands"><span>Search </span>⌘K</button><button id="refresh">Refresh</button><button id="remote">Tailscale</button></header>
 <nav id="boards" aria-label="Boards"><button id="create" aria-keyshortcuts="Meta+N">+ New card</button><div id="names"></div><button id="new">+ New board</button><button id="filterTags" aria-keyshortcuts="Meta+F">Filter tags</button></nav>
 <dialog><form><label>Board name<input required maxlength="40" autocomplete="off" autofocus></label><div><button type="button">Cancel</button> <button type="submit">Create</button></div></form></dialog>
 <div class="error" role="alert"></div>
@@ -99,11 +114,17 @@ Closing ends all running programs in every pane of this window. You can’t reop
 <input id="tagQuery" role="combobox" aria-controls="tagOptions" aria-expanded="true" aria-autocomplete="list" maxlength="40" autocomplete="off" autofocus>
 <div id="tagOptions" role="listbox"></div><small aria-live="polite"></small>
 </dialog>
+<dialog id="palette" aria-label="Command palette">
+<input autofocus autocomplete="off" role="combobox" aria-label="Search cards, sessions, boards and commands" aria-controls="results" aria-expanded="true" aria-autocomplete="list" placeholder="Search cards, sessions, boards or commands">
+<div id="results" role="listbox"></div>
+<footer>↑↓ Select · ↵ Open · ⇧↵ Locate · Esc Cancel</footer>
+</dialog>
 <dialog id="tailnet"><form>
 <label>Rex Tailscale HTTPS address<input name="address" placeholder="https://rex.tail1234.ts.net" required autofocus></label>
 <span>On the remote host, run <code>rex server tailscale pair --json</code>.</span>
 <div class="error" role="alert"></div><div><button type="button" id="disconnect">Disconnect</button><button type="button" id="cancelHost">Cancel</button><button type="submit">Connect</button></div>
 </form></dialog>
+<dialog id="connecting" aria-labelledby="connectingName"><b id="connectingName" tabindex="-1" autofocus></b><span role="status"></span><button>Back to board</button></dialog>
 <dialog id="newCard"><form>
 <label>Window name (optional)<input name="label" maxlength="128" placeholder="Automatic" autofocus></label>
 <label hidden>Host<select name="host"></select></label>
@@ -113,7 +134,7 @@ Closing ends all running programs in every pane of this window. You can’t reop
 <div class="error" role="alert"></div><div><button type="button" id="cancelCard">Cancel</button> <button type="submit">Create card</button></div>
 </form></dialog>
 <main><article><h2>Working <span></span></h2></article><article><h2>Needs me <span></span></h2></article><article><h2>Done <span></span></h2></article></main>
-<template><div class="card"><div class="tagLine"><div class="group"></div><button class="tags" aria-keyshortcuts="Meta+T">Tags</button></div><section><button class="title"></button><input class="rename" aria-label="Window name" maxlength="128" hidden><span></span><time></time><button class="expand" title="Expand">⤢</button><button class="finish"></button></section>
+<template><div class="card"><div class="tagLine"><small class="hostBadge"></small><div class="group"></div><button class="tags" aria-keyshortcuts="Meta+T">Tags</button></div><section><button class="title"></button><input class="rename" aria-label="Window name" maxlength="128" hidden><span></span><time></time><button class="expand" title="Expand">⤢</button><button class="finish"></button></section>
 <div class="preview"></div>
 <nav><div class="tabs"></div><button class="reply" title="Quick reply (R)">Reply</button><button class="add" aria-label="New terminal" title="New terminal">+</button></nav>
 <form class="composer" hidden><textarea rows="2" aria-label="Reply to OMP" placeholder="Reply to OMP"></textarea><div><select aria-label="Target pane"></select><button type="button">Cancel</button><button type="submit">Send</button></div></form>
