@@ -746,9 +746,13 @@ function create({id,name,session,host}) {
     prefix = true
     hint.textContent = 'Ctrl+B   % Right   " Below   Arrows / o Pane   n / p / 1–9 Window   x Kill pane   & Kill window'
   }
+  function ownsBatch() {
+    return shortcutBatch?.keys===keys
+  }
   function cancelKeys() {
     resetKeys()
-    if (shortcutBatch?.keys===keys) shortcutBatch = undefined
+    pendingSplit?.clear()
+    if (ownsBatch()) shortcutBatch = undefined
   }
   function hasPane(pane) {
     return opened && card.isConnected && !card.hidden && active===pane && !!term
@@ -766,6 +770,7 @@ function create({id,name,session,host}) {
       if (!next) throw Error('Window no longer available')
       const big = card.classList.contains('big')
       const armed = prefix
+      // Transfer ownership before close() cancels this card's shortcuts.
       batch.keys = next.keys
       close()
       if (assignment(target)!==selected) selectBoard(assignment(target),false)
@@ -998,7 +1003,7 @@ function create({id,name,session,host}) {
     const lane = lanes[done ? 2 : working ? 0 : 1]
     if (card.parentNode !== lane) {
       const focused = card.contains(document.activeElement) &&
-        (shortcutBatch?.keys!==keys || document.activeElement===term?.textarea) ? document.activeElement : null
+        (!ownsBatch() || document.activeElement===term?.textarea) ? document.activeElement : null
       lane.append(card)
       focused?.focus({preventScroll:true})
       count()
@@ -1029,7 +1034,7 @@ function create({id,name,session,host}) {
   }
   function size(big) {
     if (!big) pendingSplit?.clear()
-    if (shortcutBatch?.keys!==keys) resetKeys()
+    if (!ownsBatch()) resetKeys()
     card.classList.toggle('big',big)
     expand.textContent = big?'Restore':'⤢'
     expand.title = big?'Restore':'Expand'
@@ -1192,7 +1197,7 @@ function create({id,name,session,host}) {
     terminal.onResize(({cols,rows})=>board.resize(block,cols,rows))
     terminal.onData(data=>board.input(block,data))
     terminal.textarea.addEventListener('blur',()=>{
-      if (shortcutBatch?.keys!==keys) resetKeys()
+      if (!ownsBatch()) resetKeys()
     })
     terminal.textarea.addEventListener('focus',()=>{
       if (active===block) return
@@ -1271,7 +1276,7 @@ function create({id,name,session,host}) {
     if (!term) { opened = false; size(false) }
   }
   async function open(block,big=false,initialState) {
-    const batch = shortcutBatch?.keys===keys ? shortcutBatch : undefined
+    const batch = ownsBatch() ? shortcutBatch : undefined
     const request = Symbol()
     opening = request
     try {
@@ -1320,7 +1325,7 @@ function create({id,name,session,host}) {
   $('.add').onclick = () => open(null)
   expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
   return {host,keys,get name(){return name},get group(){return group},
-    render,filter,open,expand:expandNew,back(){pendingPane = undefined;close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
+    render,filter,open,expand:expandNew,back(){close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
     update(block,info) {
       const tab = tabs.find(t=>t.id===block)
       if (tab && (!info.updated || info.updated>=tab.updated)) {
